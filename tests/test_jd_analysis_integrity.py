@@ -367,6 +367,57 @@ class TestCVGeneration:
         assert latest_analysis["jd_document_id"] == jd_b_id
 
 
+# ── Test 4b: Generate succeeds after explicit-JD analysis (no second paste) ──
+
+class TestGenerateAfterExplicitJdAnalysis:
+    """generate_tailored_cv must succeed when no second paste precedes it.
+
+    Regression guard for the 422 stale-analysis guard bug:
+    Previously, handleGenerate() pasted the JD again before calling generate,
+    creating a *new* JD document whose ID differed from analysis.jd_document_id
+    → HTTP 422.  After the fix the guard resolves documents from the analysis's
+    own linked IDs rather than from get_latest_*, so no second paste is needed.
+    """
+
+    _MOCK_CV = {
+        "sections": [
+            {"heading": "Contact", "type": "contact",
+             "content": "Jane Smith\njane@example.com", "items": [], "source": "original"},
+            {"heading": "Professional Summary", "type": "summary",
+             "content": "Experienced HR professional.", "items": [], "source": "rewritten"},
+            {"heading": "Experience", "type": "experience", "content": "", "items": [
+                {"title": "HR Manager", "company": "ABC Company",
+                 "dates": "2018-2023", "details": ["Managed recruitment"]},
+            ], "source": "rewritten"},
+        ],
+        "generation_notes": "Rewrote for HR Manager role at Talent House.",
+    }
+
+    def test_generate_after_explicit_jd_analysis_succeeds(self, client: TestClient) -> None:
+        """CV generation must not 422 when analysis was run with explicit doc IDs
+        and no second JD paste is made before calling generate."""
+        token = _register_and_login(client)
+
+        # Step 1: Upload a CV and paste a JD — capture both document IDs.
+        cv_doc_id = _upload_cv(client, token)
+        jd_doc_id = _paste_jd(client, token, JD_B_TEXT)
+
+        # Step 2: Run analysis with explicit document IDs (as the fixed frontend does).
+        analysis = _run_analysis(client, token, JD_B_ANALYSIS, cv_doc_id, jd_doc_id)
+        assert analysis["cv_document_id"] == cv_doc_id
+        assert analysis["jd_document_id"] == jd_doc_id
+
+        # Step 3: Call generate directly — no second paste (simulating the
+        # fixed handleGenerate() that no longer re-calls the paste endpoint).
+        with patch(PATCH_REWRITE, new=AsyncMock(return_value=self._MOCK_CV)):
+            r_gen = client.post(GENERATE_URL, headers=_auth(token), json={})
+
+        assert r_gen.status_code == 201, (
+            f"generate_tailored_cv must succeed after explicit-JD analysis "
+            f"without a second paste, got {r_gen.status_code}: {r_gen.text}"
+        )
+
+
 # ── Test 5: Cross-request isolation ──────────────────────────────────────────
 
 class TestCrossRequestIsolation:

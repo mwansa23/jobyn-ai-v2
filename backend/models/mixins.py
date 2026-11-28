@@ -6,7 +6,7 @@ timestamps are timezone-aware ``DateTime`` on every supported backend.
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import func
 from sqlalchemy.orm import Mapped, mapped_column
@@ -21,10 +21,20 @@ class UUIDPrimaryKeyMixin:
 class TimestampMixin:
     """Adds ``created_at`` and ``updated_at`` columns maintained by the database."""
 
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    # ``default`` provides a Python-side value (microsecond precision) used by
+    # SQLite tests where ``server_default=func.now()`` only has second-level
+    # resolution.  On PostgreSQL the server default takes effect for inserts
+    # that go through the database, but the Python default is used by the ORM
+    # when constructing the row object before the INSERT, so both backends stay
+    # consistent.
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(),
+        default=lambda: datetime.now(timezone.utc),
+    )
     updated_at: Mapped[datetime] = mapped_column(
         server_default=func.now(),
         onupdate=func.now(),
+        default=lambda: datetime.now(timezone.utc),
     )
 
 

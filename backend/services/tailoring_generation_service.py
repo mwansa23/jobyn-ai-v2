@@ -156,35 +156,38 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
                 "Please re-run the analysis."
             )
 
-        # Load original CV text
-        cv_doc = await self.document_service.get_latest_cv(user_id)
+        # ── Document integrity safeguard ────────────────────────────────────────
+        # Resolve the exact documents this analysis was run against (the
+        # analysis carries explicit document IDs).  Ownership is enforced by
+        # get_document_for_user, so a deleted or foreign document fails here
+        # instead of silently falling back to the latest upload.
+        cv_doc = await self.document_service.get_document_for_user(
+            analysis.cv_document_id, user_id
+        )
         if cv_doc is None:
-            raise TailoringGenerationError("No CV found. Please upload a CV first.")
+            raise TailoringGenerationError(
+                "The CV document linked to this analysis no longer exists or does not "
+                "belong to you. Please upload your CV and re-run the analysis."
+            )
 
+        jd_doc = await self.document_service.get_document_for_user(
+            analysis.jd_document_id, user_id
+        )
+        if jd_doc is None:
+            raise TailoringGenerationError(
+                "The job description linked to this analysis no longer exists or does "
+                "not belong to you. Please paste the JD and re-run the analysis."
+            )
+
+        # Load original CV text from the analysis-linked document
         cv_text = cv_doc.extracted_text or cv_doc.pasted_text or ""
         if not cv_text.strip():
             raise TailoringGenerationError("CV document has no extracted text.")
 
-        # ── Stale-analysis safeguard ──────────────────────────────────────────
-        # Verify that the analysis was run against the *current* CV and JD
-        # documents.  If the user uploaded a new CV or JD after the analysis
-        # was run, the analysis is stale and must not be silently reused.
-        if analysis.cv_document_id != cv_doc.id:
-            raise TailoringGenerationError(
-                "The saved analysis was run against a different CV. "
-                "Please re-run the analysis with the current CV before generating."
-            )
-
-        jd_doc = await self.document_service.get_latest_job_description(user_id)
-        if jd_doc is None:
-            raise TailoringGenerationError(
-                "No job description found. Please upload or paste a JD first."
-            )
-        if analysis.jd_document_id != jd_doc.id:
-            raise TailoringGenerationError(
-                "The saved analysis was run against a different job description. "
-                "Please re-run the analysis with the current JD before generating."
-            )
+        # JD text from the analysis-linked document (used for provenance checks)
+        jd_text = jd_doc.extracted_text or jd_doc.pasted_text or ""
+        if not jd_text.strip():
+            raise TailoringGenerationError("Job description document has no text.")
 
         # Call the CV rewriter
         try:
