@@ -802,6 +802,39 @@ async def revert_cv(
     return response_data
 
 
+@router.post(
+    "/cv/{cv_id}/revalidate",
+    response_model=TailoredCVRead,
+    summary="Re-run factual validation on an existing CV version",
+)
+async def revalidate_cv(
+    cv_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    service: TailoringGenerationService = Depends(_get_generation_service),
+) -> TailoredCVRead:
+    """Re-run ``CVValidator.validate()`` against the original source CV and
+    persist the refreshed validation result into the CV version's content.
+
+    This endpoint does NOT create a new CV version — it updates the validation
+    record in place.  The visual-edit save path already revalidates; this is a
+    belt-and-suspenders explicit trigger for the candidate to refresh the issue
+    panel without making a content edit.
+
+    Returns 404 if the CV does not exist or belongs to another user.
+    """
+    try:
+        cv = await service.revalidate(current_user.id, cv_id)
+    except TailoringGenerationError as exc:
+        message = str(exc)
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if message == "Tailored CV not found."
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(status_code=code, detail=message) from exc
+    return TailoredCVRead.model_validate(cv)
+
+
 @router.get(
     "/cv/{cv_id}/export/docx",
     summary="Download the tailored CV as a DOCX file",

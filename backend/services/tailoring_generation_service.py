@@ -776,6 +776,46 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
         await self.commit()
         return await self.repository.get_by(id=cv_id) or cv
 
+    async def revalidate(
+        self,
+        user_id: uuid.UUID,
+        cv_id: uuid.UUID,
+    ) -> TailoredCV:
+        """Re-run validation against the original source CV and persist the result.
+
+        Loads the CV by ID with ownership check, resolves the original CV text
+        via ``_resolve_original_cv_text``, runs ``CVValidator.validate``, updates
+        ``cv.content['validation']`` via the repository, and returns the updated
+        record.
+
+        This is a belt-and-suspenders explicit revalidation trigger.  The
+        visual-edit save path already re-validates; this endpoint lets the
+        frontend request revalidation on demand without creating a new version.
+
+        Args:
+            user_id: Authenticated user UUID (ownership check).
+            cv_id: The CV version to revalidate.
+
+        Returns:
+            The updated :class:`TailoredCV` record with refreshed validation.
+
+        Raises:
+            TailoringGenerationError: If the CV is not found or not owned.
+        """
+        cv = await self.repository.get_owned_by_id(cv_id, user_id)
+        if cv is None:
+            raise TailoringGenerationError("Tailored CV not found.")
+
+        original_cv_text = await self._resolve_original_cv_text(user_id, cv)
+
+        updated_content = deepcopy(cv.content)
+        self._run_validation(updated_content, original_cv_text)
+
+        await self.repository.update(cv, content=updated_content)
+        await self.commit()
+
+        return await self.repository.get_by(id=cv_id) or cv
+
     async def revert_to_version(
         self,
         user_id: uuid.UUID,
