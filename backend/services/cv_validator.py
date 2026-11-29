@@ -102,56 +102,165 @@ def _present_in(value: str, text: str) -> bool:
 
 
 # Company-name suffixes that are too generic to be used as matching evidence.
+# These are stripped when extracting meaningful tokens from an employer name so
+# that the remaining tokens are name-specific.  "partners" is intentionally
+# NOT stripped: "Laura & Partners" must keep "partners" so the 2-token
+# matching threshold can be reached; the same word is equally retained on the
+# evidence side, so equivalence is preserved.
 _COMPANY_SUFFIXES = frozenset({
     "ltd", "limited", "inc", "incorporated", "llc", "plc", "co", "corp",
     "corporation", "group", "holdings", "services", "solutions", "consulting",
-    "consultants", "associates", "partners", "agency", "enterprises", "company",
-    "international", "global", "africa", "zambia", "lusaka",
+    "consultants", "agency", "enterprises", "company",
+    "international", "global",
 })
+
+# Geographic/country words that are strippable during token extraction, but
+# only when at least 2 non-geographic tokens remain afterwards — otherwise the
+# geography may be the only distinguishing part of the name.
+_GEO_WORDS = frozenset({
+    "africa", "zambia", "lusaka", "kenya", "nigeria", "ghana", "malawi",
+    "botswana", "zimbabwe", "tanzania", "uganda", "african",
+})
+
+# Connective words removed from employer names before token matching.
+_NAME_CONNECTORS = frozenset({"and", "of", "the", "for", "at", "in", "on"})
+
+
+def _normalize_employer_name(employer: str) -> str:
+    """Normalize an employer name for comparison.
+
+    - Lowercases.
+    - Replaces ``&`` with ``and`` so both spellings compare equal.
+    - Collapses punctuation (hyphens, commas, dots, apostrophes, slashes) to spaces.
+    - Collapses runs of whitespace to a single space.
+    """
+    name = employer.lower()
+    name = re.sub(r"\s*&\s*", " and ", name)
+    name = re.sub(r"[',\./]", " ", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
 
 
 def _employer_tokens(employer: str) -> set[str]:
     """Return meaningful lowercase tokens from an employer name.
 
-    Strips generic company-suffix words (Ltd, Limited, Inc, etc.) and common
-    geographic words so that the remaining tokens are name-specific.  Requires
-    tokens of at least 3 characters.
+    Strips generic company-suffix words (Ltd, Limited, Inc, Consulting, ...)
+    and connectives so the remaining tokens are name-specific.  Geographic
+    words (Zambia, Africa, ...) are stripped only when at least two
+    non-geographic tokens remain — a name like ``Zambia Airways`` keeps its
+    geography because ``airways`` alone is not enough context to strip it.
     """
-    words = re.findall(r"[a-z0-9]+", employer.lower())
-    return {
+    normalized = _normalize_employer_name(employer)
+    words = re.findall(r"[a-z0-9]+", normalized)
+    candidate = [
         w for w in words
-        if len(w) >= 3 and w not in _COMPANY_SUFFIXES and w not in _tokens("")
-    }
+        if len(w) >= 3 and w not in _COMPANY_SUFFIXES and w not in _NAME_CONNECTORS
+    ]
+    non_geo = [w for w in candidate if w not in _GEO_WORDS]
+    if len(non_geo) >= 2:
+        return set(non_geo)
+    return set(candidate)
+
+
+def _is_bullet_line(stripped: str) -> bool:
+    return (
+        stripped[:2] in ("ò ", "• ", "- ", "* ")
+        or stripped.startswith("o ")
+    )
+
+
+def _extract_employment_entries(cv_text: str) -> list[list[str]]:
+    """Group the employment-history lines into *entries* (blocks of lines).
+
+    Each entry is a list of consecutive lines covering one employment record:
+    the employer line, the role line, the dates line, and any detail bullets —
+    regardless of which individual line carries the year.  Tokens from every
+    line of an entry are valid employer evidence, so a CV that splits
+
+        Laura & Partners
+        Associate/Consultant | 2015–2017
+        Managed employment contracts.
+
+    yields one entry whose evidence includes ``laura`` and ``partners`` even
+    though neither of those lines contains both the employer and a year.
+
+    Block boundaries (a new entry starts when the current block is non-empty
+    and any of the following hold):
+
+    - the line is blank (entries separated by blank lines);
+    - the line carries a 4-digit year and the current block already has one
+      (one-line-entry CVs: each "Role, Employer (dates)" line is a new entry);
+    - the line is a plain, short (< 60 chars) line without a year and without
+      terminal sentence punctuation, and the current block already has a year
+      (split-line CVs: a bare employer name following a completed entry).
+
+    When no employment section heading exists (headingless CV), the full text
+    is used but only blocks that contain a year are kept, to stay strict.
+    """
+    section = _extract_employment_section_text(cv_text)
+    if section is None:
+        source_lines = [l for l in cv_text.splitlines()]
+        require_year = True
+    else:
+        source_lines = section.splitlines()
+        require_year = False
+
+    entries: list[list[str]] = []
+    current: list[str] = []
+    current_has_year = False
+
+    def close_block() -> None:
+        nonlocal current, current_has_year
+        if current and (not require_year or current_has_year):
+            entries.append(current)
+        current = []
+        current_has_year = False
+
+    for raw in source_lines:
+        stripped = raw.strip()
+        if not stripped:
+            close_block()
+            continue
+
+        is_bullet = _is_bullet_line(stripped)
+        has_year = bool(_YEAR_RE.search(stripped))
+
+        starts_new = False
+        if current:
+            if has_year and current_has_year and not is_bullet:
+                starts_new = True
+            elif (
+                not is_bullet
+                and not has_year
+                and current_has_year
+                and len(stripped) <= 60
+                and stripped[-1] not in ".!?;,:"
+            ):
+                starts_new = True
+
+        if starts_new:
+            close_block()
+
+        current.append(stripped)
+        if has_year:
+            current_has_year = True
+
+    close_block()
+    return entries
 
 
 def _extract_employer_tokens_from_cv(cv_text: str) -> set[str]:
-    """Return meaningful tokens drawn only from date-bearing lines inside the
-    employment-history section of the original CV.
+    """Return the union of meaningful employer tokens across all employment
+    entries (blocks) of the original CV.
 
-    Uses :func:`_extract_employment_section_text` to restrict to the employment
-    window, then collects tokens only from lines that contain a 4-digit year
-    (employer/role header lines).  Falls back to all date-bearing lines in the
-    full CV when no employment section heading is found.
+    Uses :func:`_extract_employment_entries`, so tokens are harvested from
+    complete entries — including lines without dates — not just date-bearing
+    lines.  Returns an empty set when no employment evidence exists.
     """
-    employment_text = _extract_employment_section_text(cv_text)
-
-    if employment_text is None:
-        # Headingless CV — fall back to all date-bearing lines in the full text.
-        tokens = set()
-        for line in cv_text.splitlines():
-            stripped = line.strip()
-            if stripped and _YEAR_RE.search(stripped):
-                tokens |= _employer_tokens(stripped)
-        return tokens
-
-    # Employment section text (may be empty if headings exist but no
-    # employment section was found — returns empty token set, which is
-    # correct: no employer evidence should be available).
-    tokens = set()
-    for line in employment_text.splitlines():
-        stripped = line.strip()
-        if stripped and _YEAR_RE.search(stripped):
-            tokens |= _employer_tokens(stripped)
+    tokens: set[str] = set()
+    for entry in _extract_employment_entries(cv_text):
+        for line in entry:
+            tokens |= _employer_tokens(line)
     return tokens
 
 
@@ -557,34 +666,98 @@ class CVValidator:
             employer_evidence_text = employment_text
 
         if employer and not _present_in(employer, employer_evidence_text):
-            # Verbatim match in the employment section failed.  Apply a
-            # token-overlap check against employment-section tokens.
-            employer_tokens = _employer_tokens(employer)
-            orig_employer_evidence = _extract_employer_tokens_from_cv(orig)
-            matching_tokens = employer_tokens & orig_employer_evidence
-            # Require at least 2 matching tokens, OR the whole name reduces to a
-            # single meaningful token (e.g. a one-word company name).
-            min_needed = 1 if len(employer_tokens) == 1 else 2
-            if len(matching_tokens) < min_needed:
-                return {
-                    "section": section,
-                    "item_index": item_idx,
-                    "claim": f"Employer: {employer!r}",
-                    "classification": "unsupported",
-                    "detail": (
-                        f"Employer '{employer}' not found in original employment history "
-                        f"(matched {len(matching_tokens)}/{len(employer_tokens)} "
-                        f"meaningful tokens against date-bearing CV lines)."
-                    ),
-                }
+            # Try normalized verbatim match: convert & ↔ and, collapse
+            # punctuation on both sides before comparing.
+            employer_norm = _normalize_employer_name(employer)
+            evidence_norm = _normalize_employer_name(employer_evidence_text)
+            if employer_norm and employer_norm in evidence_norm:
+                # Normalized verbatim match — the employer is traced to the
+                # original CV; nothing further to check.
+                pass
             else:
-                # At least two tokens matched but full name didn't — allow as
-                # a needs_confirmation warning (possible abbreviation / rewording).
-                issues.append(
-                    f"Full employer name '{employer}' not in original; "
-                    f"{len(matching_tokens)} token(s) matched in employment lines: "
-                    f"{matching_tokens}."
+                # Verbatim match in the employment section failed.  Match the
+                # claim against complete employment entries (employer + role +
+                # dates + bullets grouped into blocks), so names split across
+                # lines without dates still count as evidence.
+                employer_tokens = _employer_tokens(employer)
+                entries = _extract_employment_entries(orig)
+                entry_token_sets = [_employer_tokens(" ".join(e)) for e in entries]
+                union_tokens: set[str] = set()
+                for ets in entry_token_sets:
+                    union_tokens |= ets
+
+                if not employer_tokens:
+                    return {
+                        "section": section,
+                        "item_index": item_idx,
+                        "claim": f"Employer: {employer!r}",
+                        "classification": "unsupported",
+                        "detail": (
+                            f"Employer '{employer}' not found in original employment history "
+                            f"(no meaningful tokens to match)."
+                        ),
+                    }
+
+                # Every meaningful token of the claim appears inside a single
+                # employment entry → the employer is traced to the original CV.
+                full_entry_match = any(
+                    employer_tokens <= ets for ets in entry_token_sets
                 )
+
+                if len(employer_tokens) == 1:
+                    # Single meaningful token (e.g. after suffix stripping):
+                    # always issue a needs_confirmation warning, even on a
+                    # match — a one-token name is too ambiguous for silent
+                    # acceptance.  Reject if the token is absent entirely.
+                    token = next(iter(employer_tokens))
+                    if token not in union_tokens:
+                        return {
+                            "section": section,
+                            "item_index": item_idx,
+                            "claim": f"Employer: {employer!r}",
+                            "classification": "unsupported",
+                            "detail": (
+                                f"Employer '{employer}' not found in original employment history "
+                                f"(token '{token}' absent from employment entries)."
+                            ),
+                        }
+                    issues.append(
+                        f"Employer '{employer}' reduces to a single meaningful token "
+                        f"('{token}') found in the employment section — please confirm "
+                        "the full employer name."
+                    )
+                elif not full_entry_match:
+                    best_match = max(
+                        (len(employer_tokens & ets) for ets in entry_token_sets),
+                        default=0,
+                    )
+                    if best_match >= 2:
+                        # Multi-token partial match (e.g. 'Google Africa Developer
+                        # Training Program' vs CV entry 'Google Africa Developer
+                        # Program Mentor'): close but not provably identical.
+                        matching_in_best = employer_tokens & max(
+                            entry_token_sets,
+                            key=lambda ets: len(employer_tokens & ets),
+                        ) if entry_token_sets else set()
+                        issues.append(
+                            f"Full employer name '{employer}' not in original; "
+                            f"{len(matching_in_best)}/{len(employer_tokens)} meaningful "
+                            f"tokens matched within one employment entry "
+                            f"({sorted(matching_in_best)}) — possible name variant; "
+                            "please confirm."
+                        )
+                    else:
+                        return {
+                            "section": section,
+                            "item_index": item_idx,
+                            "claim": f"Employer: {employer!r}",
+                            "classification": "unsupported",
+                            "detail": (
+                                f"Employer '{employer}' not found in original employment history "
+                                f"(matched {best_match}/{len(employer_tokens)} meaningful "
+                                f"tokens against employment entries)."
+                            ),
+                        }
 
         # Title check (soft — rewordings are common)
         if title and not _present_in(title, orig):

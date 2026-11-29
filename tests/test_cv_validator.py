@@ -934,3 +934,324 @@ class TestMalformedValidationDict:
 
         # Should NOT raise â€” the dict is structurally complete.
         _check_export_allowed(cv)
+
+
+# ---------------------------------------------------------------------------
+# False-positive fix: split-line employer format
+#
+# The real CV has employer/role/dates on separate lines.  The validator must
+# harvest employer tokens from complete employment entries (blocks), not only
+# from lines that carry a 4-digit year.
+# ---------------------------------------------------------------------------
+
+# A representative CV that mirrors the real user's CV structure:
+# employer on its own line, role + dates on the next, bullets follow.
+SPLIT_LINE_CV = """
+MWANSA MATIMBA
+
+PROFESSIONAL EXPERIENCE
+
+Laura & Partners
+Associate/Consultant | 2015 - 2017
+Managed employment contracts and HRIS records.
+
+React Digital Consulting
+Managing Partner | 2019 - Present
+Developed business plans and financial models.
+
+Mooh Pooh Car Hire & Tours
+Administrator | Jan 2022 - Apr 2022
+Maintained business records.
+
+eHemp House
+HR Manager / Risk & Data Analyst | Jul 2020 - Jan 2021
+Supported HR administration and staff coordination.
+
+Google Africa Developer Program
+Mentor | 2021 - 2022
+Held regular check-ins with learners.
+
+EDUCATION
+
+Bachelor of Entrepreneurship, Mulungushi University (2008 - 2013)
+
+RELEVANT TRAINING AND CERTIFICATES
+
+Human Resources Management, Udemy (2021)
+Business Management, Tony Elumelu Foundation (2022)
+"""
+
+
+def _exp_section(company: str, title: str, dates: str, detail: str = "Some work done") -> list[dict]:
+    """Shorthand: single experience section with one item."""
+    return [{"heading": "Experience", "type": "experience", "source": "rewritten",
+             "items": [{"title": title, "company": company, "dates": dates,
+                        "details": [detail]}]}]
+
+
+class TestFalsePositiveEmployerFix:
+    """Regression tests covering the five confirmed false-positive employers.
+
+    Each test uses SPLIT_LINE_CV (employer/role/dates on separate lines) to
+    confirm that employer evidence is harvested from complete employment entries,
+    not just date-bearing lines.
+    """
+
+    # 1. Laura and Partners Consulting Limited
+
+    def test_laura_and_partners_consulting_limited_supported(self):
+        """'Laura and Partners Consulting Limited' (AI variant with 'and' instead
+        of '&' and full suffix) must resolve to supported or needs_confirmation
+        when the original CV shows 'Laura & Partners'.
+
+        Normalization: 'and' <-> '&', strip 'consulting' and 'limited' ->
+        'laura partners' on both sides -> full token match in one entry.
+        """
+        result = CVValidator.validate(
+            _exp_section("Laura and Partners Consulting Limited", "Consultant",
+                         "2015 - 2017"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'Laura and Partners Consulting Limited' must not be unsupported. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    def test_laura_ampersand_partners_consulting_limited_supported(self):
+        """'Laura & Partners Consulting Limited' (using '&') must also resolve
+        to supported or needs_confirmation."""
+        result = CVValidator.validate(
+            _exp_section("Laura & Partners Consulting Limited", "Consultant",
+                         "2015 - 2017"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'Laura & Partners Consulting Limited' must not be unsupported. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    # 2. React Digital Consulting
+
+    def test_react_digital_consulting_split_line_supported(self):
+        """'React Digital Consulting' in split-line CV format must pass."""
+        result = CVValidator.validate(
+            _exp_section("React Digital Consulting", "Managing Partner",
+                         "2019 - Present"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'React Digital Consulting' must be supported (verbatim match). "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    # 3. Mooh Pooh Car Hire & Tours
+
+    def test_mooh_pooh_split_line_supported(self):
+        """'Mooh Pooh Car Hire & Tours' in split-line CV format must pass."""
+        result = CVValidator.validate(
+            _exp_section("Mooh Pooh Car Hire & Tours", "Administrator",
+                         "Jan 2022 - Apr 2022"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'Mooh Pooh Car Hire & Tours' must be supported. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    # 4. eHemp House Zambia Limited
+
+    def test_ehemp_house_zambia_limited_supported(self):
+        """'eHemp House Zambia Limited' (AI variant) vs CV entry 'eHemp House'.
+
+        After normalizing: strip 'zambia' (geo) and 'limited' (suffix),
+        leaving 'ehemp house'; the CV entry 'eHemp House' normalizes identically
+        -> full token match in one employment entry.
+        """
+        result = CVValidator.validate(
+            _exp_section("eHemp House Zambia Limited", "HR Manager",
+                         "Jul 2020 - Jan 2021"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'eHemp House Zambia Limited' must not be unsupported. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    def test_ehemp_house_exact_split_line_supported(self):
+        """'eHemp House' exact name against split-line CV must pass."""
+        result = CVValidator.validate(
+            _exp_section("eHemp House", "HR Manager", "Jul 2020 - Jan 2021"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'eHemp House' must be supported. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    # 5. Google Africa Developer Training Program
+
+    def test_google_africa_developer_training_program_needs_confirmation(self):
+        """'Google Africa Developer Training Program' vs CV entry 'Google Africa
+        Developer Program'.
+
+        Shared meaningful tokens: google, developer, program (africa is a geo
+        word stripped from both sides).  The difference: 'training' in the claim
+        has no counterpart in the CV entry ('mentor' is the role, not the
+        employer), so the full token set does not match within one entry.
+
+        3 of 4 tokens match within one entry -> multi-token partial match ->
+        needs_confirmation (warning), NOT unsupported.  is_valid stays True.
+        """
+        result = CVValidator.validate(
+            _exp_section("Google Africa Developer Training Program", "Mentor",
+                         "2021 - 2022"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'Google Africa Developer Training Program' must not be unsupported "
+            "(3 shared tokens in one entry -> needs_confirmation). "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+        assert not result.unsupported_claims, (
+            f"Must not be unsupported: {result.unsupported_claims}"
+        )
+        # The employer must have produced a needs_confirmation warning
+        # (possible name variant), not a silent pass.
+        assert any(
+            "Google Africa Developer Training Program" in w["detail"]
+            for w in result.warnings
+        ), (
+            "Expected a needs_confirmation warning for the Google programme name "
+            f"variant. warnings: {result.warnings}"
+        )
+
+
+class TestEmployerNameNormalization:
+    """Employer name normalization: &/and, Ltd/Limited, country suffixes,
+    punctuation variants."""
+
+    def test_ampersand_vs_and(self):
+        """'Mooh Pooh Car Hire and Tours' (and) must match 'Mooh Pooh Car Hire & Tours'."""
+        result = CVValidator.validate(
+            _exp_section("Mooh Pooh Car Hire and Tours", "Administrator",
+                         "Jan 2022 - Apr 2022"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'Mooh Pooh Car Hire and Tours' must match '& Tours' via normalization. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    def test_limited_suffix_stripped(self):
+        """'React Digital Consulting Limited' must still match 'React Digital Consulting'."""
+        result = CVValidator.validate(
+            _exp_section("React Digital Consulting Limited", "Managing Partner",
+                         "2019 - Present"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'React Digital Consulting Limited' must match via suffix stripping. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    def test_country_suffix_stripped(self):
+        """'eHemp House Zambia' (country suffix) must still match 'eHemp House'."""
+        result = CVValidator.validate(
+            _exp_section("eHemp House Zambia", "HR Manager", "Jul 2020 - Jan 2021"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'eHemp House Zambia' must match via geo-suffix stripping. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    def test_punctuation_variant(self):
+        """Minor punctuation differences must not cause false positives."""
+        result = CVValidator.validate(
+            _exp_section("React-Digital Consulting", "Managing Partner",
+                         "2019 - Present"),
+            SPLIT_LINE_CV,
+        )
+        assert result.is_valid, (
+            "'React-Digital Consulting' must match 'React Digital Consulting'. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+
+class TestSeparateEmployerDateLines:
+    """Employer evidence must be found even when no single line contains both
+    the employer name and a year."""
+
+    def test_employer_line_without_year_still_evidence(self):
+        """When employer is on one line and dates are on the next, the employer
+        name must still be found as valid evidence."""
+        cv = """
+PROFESSIONAL EXPERIENCE
+
+Acme Widgets Ltd
+Senior Engineer | 2018 - 2022
+Built widgets.
+
+EDUCATION
+BSc, State University (2014)
+"""
+        result = CVValidator.validate(
+            _exp_section("Acme Widgets", "Senior Engineer", "2018 - 2022"),
+            cv,
+        )
+        assert result.is_valid, (
+            "Employer on a separate line from dates must still be evidence. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+    def test_role_dates_line_does_not_need_to_contain_employer(self):
+        """Dates may appear on a different line from the employer name."""
+        cv = """
+Professional Experience
+
+BrightPath Analytics
+Data Analyst | Jan 2020 - Dec 2021
+Analysed data.
+
+SKILLS
+SQL, Python
+"""
+        result = CVValidator.validate(
+            _exp_section("BrightPath Analytics", "Data Analyst", "Jan 2020 - Dec 2021"),
+            cv,
+        )
+        assert result.is_valid, (
+            "Employer on its own line (no year) must be accepted. "
+            f"unsupported_claims: {result.unsupported_claims}"
+        )
+
+
+class TestFabricatedEmployerStillRejected:
+    """Genuinely fabricated employers that do not appear in the original CV
+    must still be classified as unsupported."""
+
+    def test_acme_quantum_dynamics_unsupported(self):
+        """'Acme Quantum Dynamics Corporation' has no tokens in the split-line CV."""
+        result = CVValidator.validate(
+            _exp_section("Acme Quantum Dynamics Corporation", "Manager",
+                         "2020 - 2022"),
+            SPLIT_LINE_CV,
+        )
+        assert not result.is_valid, (
+            "Completely fabricated employer must be unsupported. "
+            f"findings: {result.findings}"
+        )
+        assert any("Acme Quantum Dynamics" in c["claim"] for c in result.unsupported_claims), (
+            f"Wrong claim flagged: {result.unsupported_claims}"
+        )
+
+    def test_unrelated_tokens_unsupported(self):
+        """An employer with no tokens in the employment section must still fail."""
+        result = CVValidator.validate(
+            _exp_section("Nebula Technologies Ltd", "Engineer", "2018 - 2020"),
+            SPLIT_LINE_CV,
+        )
+        assert not result.is_valid, (
+            "'Nebula Technologies' (no tokens in SPLIT_LINE_CV) must be unsupported."
+        )
+
