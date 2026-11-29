@@ -1255,3 +1255,332 @@ class TestFabricatedEmployerStillRejected:
             "'Nebula Technologies' (no tokens in SPLIT_LINE_CV) must be unsupported."
         )
 
+
+# ---------------------------------------------------------------------------
+# Evidence-aware CV tailoring: per-bullet duty grounding, summary claims,
+# and education qualification preservation.
+# ---------------------------------------------------------------------------
+
+# Fixture CV based on verified source evidence for the four employers.
+# EDUCATION section uses an explicit heading so the education extractor works.
+EVIDENCE_CV = """
+Mwansa Matimba
+mwansa@example.com | +260 97 0000000
+
+PROFESSIONAL EXPERIENCE
+
+React Digital Consulting
+Managing Partner | Jun 2019 - Present
+Manage daily business operations.
+Primary point of contact for client inquiries via email and phone.
+Draft correspondence, business plans and reports.
+Coordinate schedules and professional workshops.
+Conduct market research.
+Streamline internal processes.
+Use AI and Microsoft Office tools.
+
+Mooh Pooh Car Hire & Tours
+Administrator | Jan 2022 - Apr 2022
+Daily office operations and fleet-management logistics.
+Maintain office records and payroll-system data.
+Client contracts and agreements.
+Financial reporting.
+Office communications and client relationship management.
+
+Laura & Partners Consulting Limited
+Associate / Consultant | 2015 - 2017
+Manage employment contracts.
+Staff attendance and performance records.
+Recruitment, candidate sourcing and orientation and onboarding.
+HRIS data management.
+Health and safety.
+Grievance and disciplinary procedures.
+
+OAG
+Auditor | 2013 - 2015
+Financial-record verification.
+Data analysis.
+Audit reporting and internal controls.
+
+EDUCATION
+
+Bachelor of Entrepreneurship, Mulungushi University, Zambia (2008 - 2013)
+
+RELEVANT TRAINING AND CERTIFICATES
+
+Human Resources Management, Udemy (2021)
+Business Management, Tony Elumelu Foundation (2022)
+"""
+
+
+def _make_exp_section(company: str, title: str, dates: str, details: list[str]) -> list[dict]:
+    """Return a minimal sections list with one experience item."""
+    return [{"heading": "Experience", "type": "experience", "source": "rewritten",
+             "items": [{"title": title, "company": company,
+                        "dates": dates, "details": details}]}]
+
+
+class TestDutiesNotTransferredBetweenEmployers:
+    """Duty bullets must only be validated against the matched employer's own
+    evidence — not transferred from another employer."""
+
+    def test_genuine_react_bullet_supported(self):
+        """A genuine React Digital Consulting duty bullet must be supported."""
+        result = CVValidator.validate(
+            _make_exp_section(
+                "React Digital Consulting",
+                "Managing Partner",
+                "2019 - Present",
+                ["Draft correspondence, business plans and reports"],
+            ),
+            EVIDENCE_CV,
+        )
+        assert result.is_valid, (
+            "A genuine React bullet must be supported. "
+            f"unsupported: {result.unsupported_claims}"
+        )
+
+    def test_laura_bullet_under_react_unsupported(self):
+        """A recruitment duty (documented only under Laura & Partners) must be
+        unsupported when attributed to React Digital Consulting."""
+        result = CVValidator.validate(
+            _make_exp_section(
+                "React Digital Consulting",
+                "Managing Partner",
+                "2019 - Present",
+                ["Recruitment, candidate sourcing and orientation and onboarding"],
+            ),
+            EVIDENCE_CV,
+        )
+        assert not result.is_valid, (
+            "A Laura & Partners recruitment bullet under React must be "
+            "unsupported (cross-employer transfer). "
+            f"unsupported: {result.unsupported_claims}"
+        )
+        assert any(
+            "different employer" in c["detail"] or "cross" in c["detail"].lower()
+            or "different" in c["detail"].lower()
+            for c in result.unsupported_claims
+        ), (
+            f"Expected cross-employer detail. unsupported: {result.unsupported_claims}"
+        )
+
+
+class TestStatutoryClaimsRejected:
+    """NAPSA, NHIMA and TPIN nowhere in the CV — bullets claiming these must
+    be unsupported regardless of the employer."""
+
+    def test_napsa_nhima_tpin_bullet_under_react_unsupported(self):
+        """'NAPSA, NHIMA and TPIN statutory registrations' under React must
+        be unsupported — these acronyms appear nowhere in the CV."""
+        result = CVValidator.validate(
+            _make_exp_section(
+                "React Digital Consulting",
+                "Managing Partner",
+                "2019 - Present",
+                ["NAPSA, NHIMA and TPIN statutory registrations"],
+            ),
+            EVIDENCE_CV,
+        )
+        assert not result.is_valid, (
+            "NAPSA/NHIMA/TPIN bullet must be unsupported (not in CV). "
+            f"unsupported: {result.unsupported_claims}"
+        )
+
+
+class TestJDKeywordsCannotInventReceptionDuties:
+    """JD keywords must not cause the validator to accept invented
+    reception/visitor-management duties under employers that have no such
+    evidence."""
+
+    def test_reception_bullet_under_react_unsupported(self):
+        """'Front desk reception and visitor management' under React must be
+        unsupported — React has no reception evidence."""
+        result = CVValidator.validate(
+            _make_exp_section(
+                "React Digital Consulting",
+                "Managing Partner",
+                "2019 - Present",
+                ["Front desk reception and visitor management"],
+            ),
+            EVIDENCE_CV,
+        )
+        assert not result.is_valid, (
+            "Reception/visitor-management bullet under React must be unsupported. "
+            f"unsupported: {result.unsupported_claims}"
+        )
+
+    def test_reception_bullet_under_mooh_pooh_unsupported(self):
+        """'Front desk reception and visitor management' under Mooh Pooh must
+        also be unsupported — Mooh Pooh has no reception evidence."""
+        result = CVValidator.validate(
+            _make_exp_section(
+                "Mooh Pooh Car Hire & Tours",
+                "Administrator",
+                "Jan 2022 - Apr 2022",
+                ["Front desk reception and visitor management"],
+            ),
+            EVIDENCE_CV,
+        )
+        assert not result.is_valid, (
+            "Reception bullet under Mooh Pooh must be unsupported. "
+            f"unsupported: {result.unsupported_claims}"
+        )
+
+
+class TestTransferableSkillInSummaryAllowed:
+    """A summary mentioning a skill documented under any employer must pass.
+    A summary mentioning an unsupported acronym must be blocked."""
+
+    def test_recruitment_in_summary_supported(self):
+        """'Recruitment and onboarding support' — documented under Laura &
+        Partners — must not be unsupported in a summary."""
+        sections = [{
+            "heading": "Professional Summary",
+            "type": "summary",
+            "content": (
+                "Seasoned business operations professional with recruitment "
+                "and onboarding experience."
+            ),
+            "items": [],
+            "source": "rewritten",
+        }]
+        result = CVValidator.validate(sections, EVIDENCE_CV)
+        summary_unsp = [
+            c for c in result.unsupported_claims
+            if "recruitment" in c.get("claim", "").lower()
+            or "onboarding" in c.get("claim", "").lower()
+        ]
+        assert not summary_unsp, (
+            "Summary phrase mentioning recruitment (evidenced under Laura & Partners) "
+            "must not be unsupported. "
+            f"unsupported: {result.unsupported_claims}"
+        )
+
+    def test_napsa_in_summary_unsupported(self):
+        """'NAPSA and NHIMA compliance' in a summary must be unsupported —
+        these acronyms appear nowhere in the CV."""
+        sections = [{
+            "heading": "Professional Summary",
+            "type": "summary",
+            "content": "Expert in NAPSA and NHIMA compliance for all employees.",
+            "items": [],
+            "source": "rewritten",
+        }]
+        result = CVValidator.validate(sections, EVIDENCE_CV)
+        assert not result.is_valid, (
+            "Summary mentioning NAPSA/NHIMA must be unsupported. "
+            f"unsupported: {result.unsupported_claims}"
+        )
+
+
+class TestSupportedClaimsStillPass:
+    """Genuine bullets from all four employers must validate as supported
+    end-to-end when submitted together."""
+
+    def test_all_four_employers_genuine_bullets_pass(self):
+        """All four employers with genuine bullets must be fully supported."""
+        sections = [{
+            "heading": "Experience", "type": "experience", "source": "rewritten",
+            "items": [
+                {
+                    "title": "Managing Partner",
+                    "company": "React Digital Consulting",
+                    "dates": "2019 - Present",
+                    "details": [
+                        "Primary point of contact for client inquiries via email and phone",
+                        "Conduct market research",
+                    ],
+                },
+                {
+                    "title": "Administrator",
+                    "company": "Mooh Pooh Car Hire & Tours",
+                    "dates": "Jan 2022 - Apr 2022",
+                    "details": [
+                        "Client contracts and agreements",
+                        "Financial reporting",
+                    ],
+                },
+                {
+                    "title": "Associate / Consultant",
+                    "company": "Laura & Partners Consulting Limited",
+                    "dates": "2015 - 2017",
+                    "details": [
+                        "Manage employment contracts",
+                        "HRIS data management",
+                    ],
+                },
+                {
+                    "title": "Auditor",
+                    "company": "OAG",
+                    "dates": "2013 - 2015",
+                    "details": [
+                        "Data analysis",
+                        "Audit reporting and internal controls",
+                    ],
+                },
+            ],
+        }]
+        result = CVValidator.validate(sections, EVIDENCE_CV)
+        assert result.is_valid, (
+            "All four employers with genuine bullets must be fully supported. "
+            f"unsupported: {result.unsupported_claims}\n"
+            f"warnings: {result.warnings}"
+        )
+
+
+class TestMissingDegreeFlagged:
+    """Education qualification preservation: a dropped degree must be flagged."""
+
+    def test_missing_degree_produces_warning(self):
+        """Generated education omitting 'Bachelor of Entrepreneurship' must
+        produce a needs_confirmation warning."""
+        # Generated education keeps an evidenced qualification name but
+        # drops the degree: "Business Management" appears in the training
+        # section of EVIDENCE_CV, so the item itself validates fine and the
+        # only finding is the missing-degree preservation warning.
+        sections = [{
+            "heading": "Education", "type": "education", "source": "rewritten",
+            "items": [
+                {"qualification": "Business Management",
+                 "institution": "Mulungushi University", "dates": "2008 - 2013"},
+            ],
+        }]
+        result = CVValidator.validate(sections, EVIDENCE_CV)
+        assert result.is_valid, (
+            "The omission case must warn, not block: the generated "
+            "qualification is evidenced and only the degree is missing. "
+            f"unsupported: {result.unsupported_claims}"
+        )
+        # The warning should mention the missing original degree.
+        edu_warnings = [
+            w for w in result.warnings
+            if "entrepreneurship" in w.get("detail", "").lower()
+            or "entrepreneurship" in w.get("claim", "").lower()
+        ]
+        assert edu_warnings, (
+            "A warning must be produced when 'Bachelor of Entrepreneurship' "
+            "is not present in the generated education section. "
+            f"warnings: {result.warnings}"
+        )
+
+    def test_included_degree_no_warning(self):
+        """Generated education that includes 'Bachelor of Entrepreneurship'
+        must produce no education-qualification warnings."""
+        sections = [{
+            "heading": "Education", "type": "education", "source": "rewritten",
+            "items": [
+                {"qualification": "Bachelor of Entrepreneurship",
+                 "institution": "Mulungushi University", "dates": "2008 - 2013"},
+            ],
+        }]
+        result = CVValidator.validate(sections, EVIDENCE_CV)
+        edu_missing_warnings = [
+            w for w in result.warnings
+            if "original qualification" in w.get("detail", "").lower()
+        ]
+        assert not edu_missing_warnings, (
+            "No missing-qualification warning when degree is present. "
+            f"warnings: {result.warnings}"
+        )
+

@@ -86,6 +86,80 @@ def _tokens(text: str) -> set[str]:
     return {w for w in words if w not in _STOPWORDS and len(w) > 2}
 
 
+# Generic duty/action words that are too common to serve as discriminating
+# evidence for a specific employer.  Stripped before per-bullet evidence
+# grounding to reduce false negatives on legitimately reworded bullets.
+_DUTY_STOPWORDS: frozenset[str] = frozenset({
+    "managing", "managed", "manage",
+    "responsible", "responsibilities",
+    "daily", "day",
+    "including", "includes", "included",
+    "support", "supporting", "supported",
+    "assisting", "assisted", "assist",
+    "ensuring", "ensured", "ensure",
+    "maintaining", "maintained", "maintain",
+    "overseeing", "overseen", "oversee",
+    "providing", "provided", "provide",
+    "handling", "handled", "handle",
+    "performing", "performed", "perform",
+    "conducting", "conducted", "conduct",
+    "developing", "developed", "develop",
+    "coordinating", "coordinated", "coordinate",
+    "preparing", "prepared", "prepare",
+    "implementing", "implemented", "implement",
+    "monitoring", "monitored", "monitor",
+    "reviewing", "reviewed", "review",
+    "directing", "directed", "directs",
+    "led", "leading", "spearheaded", "heading", "headed",
+    "drove", "driven", "executed", "executing",
+    "delivering", "delivered",
+    "using", "used", "use",
+    "general", "various", "multiple",
+    "tasks", "task", "duties", "duty",
+    "work", "working",
+    "new", "current", "key", "main", "primary",
+})
+
+
+def _duty_tokens(text: str) -> set[str]:
+    """Return meaningful lowercase tokens from a duty bullet, removing both
+    standard stopwords and generic duty-action words from *_DUTY_STOPWORDS*."""
+    base = _tokens(text)
+    return base - _DUTY_STOPWORDS
+
+
+# Generic soft-skill / career-prose words that are not verifiable factual
+# claims.  A summary phrase is only flagged when its remaining meaningful
+# tokens are ALL absent from the original CV.
+_SOFT_SKILL_WORDS: frozenset[str] = frozenset({
+    "experienced", "experience", "expertise", "experiences",
+    "strong", "excellent", "exceptional", "outstanding", "proven",
+    "results", "driven", "oriented", "focused", "motivated", "dedicated",
+    "diligent", "proactive", "dynamic", "versatile", "adaptable",
+    "communication", "communications", "interpersonal", "teamwork",
+    "team", "player", "collaboration", "collaborative",
+    "leadership", "organizational", "organisational", "organisation",
+    "organization", "abilities", "ability", "aptitude", "skills",
+    "skill", "offering", "bringing", "combining", "seeking", "looking",
+    "opportunity", "career", "professional", "profile", "summary",
+    "detail", "passionate", "enthusiastic", "committed", "commitment",
+    "problem", "solving", "solutions", "time", "management",
+    "extensive", "hands", "track", "record", "highly", "deep", "broad",
+})
+
+
+def _claim_tokens(text: str) -> set[str]:
+    """Meaningful tokens for summary/competency claim checking: duty
+    stopwords plus soft-skill prose words are removed so that only
+    verifiable factual/skill content remains."""
+    return _duty_tokens(text) - _SOFT_SKILL_WORDS
+
+
+def _is_acronym(word: str) -> bool:
+    """True when *word* looks like an acronym (NAPSA, NHIMA, TPIN, HRIS)."""
+    return 3 <= len(word) <= 10 and word.isupper()
+
+
 def _overlap_ratio(a: str, b: str) -> float:
     """Return Jaccard-style overlap of meaningful tokens between *a* and *b*."""
     ta, tb = _tokens(a), _tokens(b)
@@ -355,6 +429,71 @@ def _extract_employment_section_text(cv_text: str) -> str:
     return "\n".join(employment_lines)
 
 
+def _extract_education_section_text(cv_text: str) -> str:
+    """Return only the lines belonging to the original CV's education
+    (or qualifications) section.
+
+    Uses the same short-heading detection vocabulary approach as the
+    employment extractor.  Returns an empty string when no education
+    section heading is found.
+    """
+    _EDUCATION_HEADINGS = re.compile(
+        r"^(education|educational\s+background|academic\s+background"
+        r"|qualifications?|academic\s+qualifications?)\s*"
+        r"(:)?$",
+        re.IGNORECASE,
+    )
+    # Vocabulary of words that can follow "education"/"qualifications" in a
+    # heading without changing its meaning.
+    _EDUCATION_HEADING_WORDS = frozenset({
+        "education", "educational", "academic", "qualifications",
+        "qualification", "background", "history", "and", "the", "&",
+    })
+
+    education_lines: list[str] = []
+    in_education = False
+
+    for line in cv_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        is_short = len(stripped) <= 60
+        has_year = bool(_YEAR_RE.search(stripped))
+        is_bullet = stripped[:2] in ("ò ", "• ", "- ", "* ") or stripped.startswith("o ")
+
+        if is_short and not has_year and not is_bullet:
+            stripped_heading = stripped.rstrip(":").strip()
+            if _EDUCATION_HEADINGS.match(stripped_heading):
+                in_education = True
+                continue
+            # Another section heading (e.g. RELEVANT TRAINING) closes the window.
+            words = re.findall(r"[a-z0-9&]+", stripped_heading.lower())
+            if words and all(w in _EDUCATION_HEADING_WORDS for w in words):
+                continue  # still an education-style heading
+            # Recognised non-education heading: close the window only when
+            # it matches common section-heading vocabulary.
+            _OTHER_HEADING_WORDS = frozenset({
+                "experience", "professional", "work", "employment", "career",
+                "training", "relevant", "certificates", "certifications",
+                "certificates", "skills", "summary", "profile", "objective",
+                "languages", "volunteer", "awards", "publications",
+                "projects", "interests", "memberships", "references",
+                "history", "records", "development", "courses", "course",
+            })
+            if all(
+                w in _OTHER_HEADING_WORDS or w in {"and", "the", "of", "for", "&"}
+                for w in words
+            ):
+                in_education = False
+                continue
+
+        if in_education:
+            education_lines.append(stripped)
+
+    return "\n".join(education_lines)
+
+
 # ── Placeholder detection ────────────────────────────────────────────────────
 
 # Common placeholder values that LLMs emit when they don't have real data.
@@ -533,6 +672,54 @@ class CVValidator:
                         unsupported.append(finding)
                     elif finding["classification"] == "needs_confirmation":
                         warnings.append(finding)
+
+                # ── Education qualification preservation check ────────────────
+                # Compare generated education entries against the original CV's
+                # education section.  Any qualification in the original that
+                # does not appear in any generated item → needs_confirmation.
+                orig_edu_text = _extract_education_section_text(orig)
+                if orig_edu_text:
+                    # Extract qualification-like phrases from the original
+                    # education section — lines that look like degree/diploma
+                    # entries (not blank lines or pure-heading lines).
+                    orig_edu_qualifications: list[str] = []
+                    for eline in orig_edu_text.splitlines():
+                        eline = eline.strip()
+                        if not eline:
+                            continue
+                        # Lines with years or longer lines are likely entries.
+                        if len(eline) > 10:
+                            orig_edu_qualifications.append(eline)
+
+                    # Collect all qualification text from generated items.
+                    gen_qual_text = " ".join(
+                        (item.get("qualification") or item.get("degree") or "") + " " +
+                        (item.get("institution") or "")
+                        for item in items
+                        if isinstance(item, dict)
+                    ).lower()
+
+                    for orig_q_line in orig_edu_qualifications:
+                        q_toks = _tokens(orig_q_line)
+                        # Keep only non-year, word tokens; at least 2 needed.
+                        q_toks -= {t for t in q_toks if t.isdigit()}
+                        if len(q_toks) < 2:
+                            continue
+                        # Count how many of this entry's tokens appear in
+                        # the generated education text.
+                        matched = sum(1 for t in q_toks if t in gen_qual_text)
+                        if matched / len(q_toks) < 0.5:
+                            # Likely dropped or significantly altered entry.
+                            warnings.append({
+                                "section": sec_heading,
+                                "section_index": sec_idx,
+                                "claim": f"Original qualification: {orig_q_line!r}",
+                                "classification": "needs_confirmation",
+                                "detail": (
+                                    f"Original qualification '{orig_q_line}' appears "
+                                    "to be missing from the generated CV."
+                                ),
+                            })
                 continue
 
             # ── Certifications ───────────────────────────────────────────────
@@ -577,7 +764,74 @@ class CVValidator:
                 elif f["classification"] == "needs_confirmation":
                     warnings.append(f)
 
-            if not quant_findings:
+            # ── Summary/competency factual-claim check ────────────────────────
+            # A summary or competency claim may draw on ANY employer's
+            # evidence, so the check is against the full CV.  Claims whose
+            # meaningful tokens appear nowhere in the CV are unsupported.
+            sec_identity = f"{sec_heading} {sec_type}".lower()
+            is_claim_section = (
+                sec_type == "summary" or "competenc" in sec_identity
+            )
+            if is_claim_section:
+                claim_texts: list[str] = []
+                if content:
+                    # Split into phrases (sentences, comma/semicolon clauses).
+                    for phrase in re.split(r"[.;•]|,\s", content):
+                        phrase = phrase.strip()
+                        if phrase:
+                            claim_texts.append(phrase)
+                for c_item in items:
+                    if isinstance(c_item, str) and c_item.strip():
+                        claim_texts.append(c_item.strip())
+                    elif isinstance(c_item, dict):
+                        for v in c_item.values():
+                            if isinstance(v, str) and v.strip():
+                                claim_texts.append(v.strip())
+
+                orig_lower = orig.lower()
+                for phrase in claim_texts:
+                    ptoks = _claim_tokens(phrase)
+                    if not ptoks:
+                        continue
+                    found = [t for t in ptoks if t in orig_lower]
+                    if found:
+                        continue  # at least one token is evidenced
+                    # Single-token acronym claims (NAPSA, NHIMA, TPIN) are
+                    # checkable on their own.
+                    words = re.findall(r"[A-Za-z]+", phrase)
+                    acronyms = [w for w in words if _is_acronym(w)]
+                    if acronyms and any(a.lower() not in orig_lower for a in acronyms):
+                        missing = ", ".join(
+                            a for a in acronyms if a.lower() not in orig_lower
+                        )
+                        f = {
+                            "section": sec_heading,
+                            "section_index": sec_idx,
+                            "claim": f"Summary claim: {phrase!r}",
+                            "classification": "unsupported",
+                            "detail": (
+                                f"Claim mentions '{missing}' which appears nowhere "
+                                "in the original CV — possible fabrication."
+                            ),
+                        }
+                        all_findings.append(f)
+                        unsupported.append(f)
+                        continue
+                    if len(ptoks) >= 2:
+                        f = {
+                            "section": sec_heading,
+                            "section_index": sec_idx,
+                            "claim": f"Summary claim: {phrase!r}",
+                            "classification": "unsupported",
+                            "detail": (
+                                f"Claim '{phrase.strip()}' has no supporting "
+                                "evidence in the original CV — possible fabrication."
+                            ),
+                        }
+                        all_findings.append(f)
+                        unsupported.append(f)
+
+            if not quant_findings and not is_claim_section:
                 all_findings.append({
                     "section": sec_heading,
                     "section_index": sec_idx,
@@ -800,6 +1054,119 @@ class CVValidator:
                 }
             elif qf["classification"] == "needs_confirmation":
                 issues.append(qf["detail"])
+
+        # ── Per-bullet duty grounding ──────────────────────────────────────
+        # Validate each duty bullet against the matched employer's OWN entry
+        # only, so duties from a different employer cannot be transferred.
+        if isinstance(details, list) and details:
+            entries = _extract_employment_entries(orig)
+            if entries:
+                # Identify the entry that best matches this employer.
+                employer_toks = _employer_tokens(employer) if employer else set()
+                matched_entry_idx = None
+                if employer_toks:
+                    best_overlap = 0
+                    for eidx, entry in enumerate(entries):
+                        entry_text = " ".join(entry)
+                        ets = _employer_tokens(entry_text)
+                        overlap = len(employer_toks & ets)
+                        if overlap > best_overlap:
+                            best_overlap = overlap
+                            matched_entry_idx = eidx
+
+                if matched_entry_idx is not None:
+                    matched_entry_text = " ".join(entries[matched_entry_idx]).lower()
+                    # Build all-other-entries text for cross-employer detection.
+                    other_entries_text = " ".join(
+                        " ".join(e)
+                        for i, e in enumerate(entries)
+                        if i != matched_entry_idx
+                    ).lower()
+
+                    for bullet in details:
+                        if not isinstance(bullet, str):
+                            continue
+                        btoks = _duty_tokens(bullet)
+                        if not btoks:
+                            # Nothing meaningful left — cannot validate.
+                            continue
+
+                        in_matched = sum(1 for t in btoks if t in matched_entry_text)
+                        total = len(btoks)
+                        ratio = in_matched / total
+
+                        if len(btoks) <= 2:
+                            # Short bullets: only the cross-employer check
+                            # runs (a token evidenced under a DIFFERENT
+                            # employer with none in the matched entry is a
+                            # transfer).  Fabrication cannot be judged on
+                            # two tokens without false positives.
+                            if in_matched == 0:
+                                cross_tokens = [
+                                    t for t in btoks if t in other_entries_text
+                                ]
+                                if cross_tokens:
+                                    return {
+                                        "section": section,
+                                        "item_index": item_idx,
+                                        "claim": f"Duty bullet: {bullet!r}",
+                                        "classification": "unsupported",
+                                        "detail": (
+                                            f"Duty appears in the original CV under a "
+                                            f"different employer — cannot be attributed "
+                                            f"to '{employer}'."
+                                        ),
+                                    }
+                            # Otherwise skip (too generic to validate).
+                            continue
+
+                        if ratio >= 0.5:
+                            # At least half the distinctive tokens are in the
+                            # matched entry — this bullet is supported.
+                            continue
+
+                        # Check whether the tokens appear in a DIFFERENT entry.
+                        in_other = sum(1 for t in btoks if t in other_entries_text)
+                        other_ratio = in_other / total
+
+                        if other_ratio >= 0.5 and in_other > in_matched:
+                            # Majority of tokens are in a different employer's
+                            # entry — cross-employer transfer detected.
+                            return {
+                                "section": section,
+                                "item_index": item_idx,
+                                "claim": f"Duty bullet: {bullet!r}",
+                                "classification": "unsupported",
+                                "detail": (
+                                    f"Duty appears in the original CV under a different employer "
+                                    f"— cannot be attributed to '{employer}'."
+                                ),
+                            }
+
+                        # Check whether the tokens appear anywhere in the CV.
+                        full_in_matched = sum(
+                            1 for t in btoks if t in orig.lower()
+                        )
+                        if full_in_matched / total < 0.3:
+                            # Tokens mostly absent from the entire CV.
+                            return {
+                                "section": section,
+                                "item_index": item_idx,
+                                "claim": f"Duty bullet: {bullet!r}",
+                                "classification": "unsupported",
+                                "detail": (
+                                    "Duty not found in original CV for any employer "
+                                    "— possible fabrication."
+                                ),
+                            }
+
+                        if ratio < 0.3:
+                            # Partial match only — surface for confirmation
+                            # but don't hard-block.
+                            issues.append(
+                                f"Duty bullet '{bullet}' has weak evidence in matched "
+                                f"employer entry ({ratio:.0%} token match)."
+                            )
 
         # ── Duration-claim validation ──────────────────────────────────────
         # Flag fabricated experience-duration claims like "3+ years of
