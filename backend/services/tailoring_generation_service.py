@@ -16,6 +16,7 @@ the data layer (``TailoredCVRepository``, ``TailoringAnalysisRepository``,
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from copy import deepcopy
 from typing import Any
@@ -27,7 +28,7 @@ from backend.repositories.tailored_cv import TailoredCVRepository
 from backend.repositories.tailoring_analysis import TailoringAnalysisRepository
 from backend.repositories.tailoring import TailoringDocumentRepository
 from backend.services.base import BaseService
-from backend.services.cv_validator import CVValidator
+from backend.services.cv_validator import CVValidator, CompetencySubstitutor
 from backend.services.tailoring_service import TailoringService
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,197 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
                 "validation_summary": "Validation skipped due to an internal error.",
             }
 
+    # ---------------------------------------------------------------------------
+    # Evidence-based competency substitution
+    # ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _is_competency_section(section: dict[str, Any]) -> bool:
+        """True when a section is a core-competencies section."""
+        heading = str(section.get("heading") or "").lower()
+        sec_type = str(section.get("type") or "").lower()
+        return "competenc" in heading or "competenc" in sec_type
+
+    def _apply_competency_substitution(
+        self,
+        content: dict[str, Any],
+        original_cv_text: str,
+    ) -> None:
+        """Replace unsupported competency phrases with evidence-based ones.
+
+        Runs after validation when competency-section claims are flagged as
+        unsupported.  For each flagged phrase, derive a supported replacement
+        from the candidate's own CV evidence, substitute it into the section
+        content, mark the new item ``source: "rewritten"``, keep every other
+        genuine competency, and record the substitution under
+        ``content["competency_replacements"]`` for candidate review.
+
+        When a competency section ends up with no supported items at all, it
+        is dropped cleanly from ``sections`` so no empty heading renders.
+
+        The caller must re-run validation afterwards (this method does not
+        itself mutate the validation record).
+        """
+        validation = content.get("validation") or {}
+        unsupported = validation.get("unsupported_claims") or []
+        if not unsupported or not original_cv_text.strip():
+            return
+
+        replacements: list[dict[str, str]] = []
+        sections = content.get("sections", [])
+
+        # Collect the unsupported competency phrases (exact text between the
+        # claim-label quotes: Competency claim: '...')
+        unsupported_phrases: list[str] = []
+        for claim in unsupported:
+            claim_text = str(claim.get("claim") or "")
+            if not claim_text.startswith("Competency claim:"):
+                continue
+            match = re.match(r"^Competency claim:\s*'(.*)'$", claim_text, re.DOTALL)
+            if match:
+                unsupported_phrases.append(match.group(1))
+        if not unsupported_phrases:
+            return
+
+        new_sections: list[dict[str, Any]] = []
+        for section in sections:
+            if not isinstance(section, dict) or not self._is_competency_section(section):
+                new_sections.append(section)
+                continue
+
+            items = section.get("items") or []
+            content_text = (section.get("content") or "").strip()
+
+            # Determine which items/content phrases are unsupported and
+            # replace them in place.
+            def is_unsupported(text: str) -> bool:
+                # Exact match against the flagged phrases (claim texts were
+                # taken verbatim from the section).
+                return any(text.strip() == p for p in unsupported_phrases)
+
+            # Candidate-confirmed items are never touched — the candidate's
+            # explicit edits win over substitution.
+            new_items: list[dict[str, Any]] = []
+            for item in items:
+                if isinstance(item, str):
+                    if is_unsupported(item):
+                        for sug in CompetencySubstitutor.suggest_replacements(
+                            item, original_cv_text,
+                            existing_suggestions=[
+                                r["suggested"] for r in replacements
+                            ],
+                        ):
+                            new_items.append({"value": sug["suggested"], "source": "rewritten"})
+                            replacements.append(sug)
+                    else:
+                        new_items.append(item)
+                elif isinstance(item, dict):
+                    value = str(item.get("value") or item.get("name") or "")
+                    if item.get("source") == "candidate_confirmed":
+                        new_items.append(item)
+                    elif value and is_unsupported(value):
+                        for sug in CompetencySubstitutor.suggest_replacements(
+                            value, original_cv_text,
+                            existing_suggestions=[
+                                r["suggested"] for r in replacements
+                            ],
+                        ):
+                            new_items.append({"value": sug["suggested"], "source": "rewritten"})
+                            replacements.append(sug)
+                    else:
+                        new_items.append(item)
+
+            if new_items:
+                section["items"] = new_items
+                # Content-mode competency sections: replace unsupported
+                # phrases inside the prose too.
+                if content_text and not items:
+                    new_text = content_text
+                    for phrase in unsupported_phrases:
+                        if phrase in new_text:
+                            suggs = CompetencySubstitutor.suggest_replacements(
+                                phrase, original_cv_text,
+                                existing_suggestions=[
+                                    r["suggested"] for r in replacements
+                                ],
+                            )
+                            if suggs:
+                                new_text = new_text.replace(
+                                    phrase, suggs[0]["suggested"]
+                                )
+                                replacements.append(suggs[0])
+                    if new_text != content_text:
+                        section["content"] = new_text
+                new_sections.append(section)
+            elif content_text:
+                # Items emptied but prose remains — keep if the prose has
+                # any evidenced content.
+                new_sections.append(section)
+            else:
+                # No supported items and no prose: drop the section cleanly.
+                pass
+
+        content["sections"] = new_sections
+
+        if replacements:
+            content["competency_replacements"] = replacements
+
+    def _carry_over_candidate_confirmed(
+        self,
+        previous_content: dict[str, Any] | None,
+        content: dict[str, Any],
+    ) -> None:
+        """Ensure candidate-confirmed competency items survive regeneration.
+
+        A fresh LLM regeneration has no memory of prior versions, so any
+        competency item the candidate added or confirmed via the visual
+        editor in the latest prior version is re-inserted into the new
+        version's competency section.
+        """
+        if not previous_content:
+            return
+        prev_sections = previous_content.get("sections", [])
+        confirmed: list[dict[str, Any]] = []
+        for section in prev_sections:
+            if not isinstance(section, dict) or not self._is_competency_section(section):
+                continue
+            for item in section.get("items") or []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("source") == "candidate_confirmed"
+                    and str(item.get("value") or item.get("name") or "").strip()
+                ):
+                    confirmed.append(deepcopy(item))
+        if not confirmed:
+            return
+
+        # Find or create the competency section in the new content.
+        target: dict[str, Any] | None = None
+        for section in content.get("sections", []):
+            if isinstance(section, dict) and self._is_competency_section(section):
+                target = section
+                break
+        if target is None:
+            target = {
+                "heading": "Core Competencies",
+                "type": "competencies",
+                "content": "",
+                "items": [],
+                "source": "rewritten",
+            }
+            content.setdefault("sections", []).append(target)
+
+        existing_values = {
+            str(i.get("value") or i.get("name") or "").strip().lower()
+            for i in (target.get("items") or [])
+            if isinstance(i, dict)
+        }
+        for item in confirmed:
+            value = str(item.get("value") or item.get("name") or "").strip()
+            if value.lower() not in existing_values:
+                target.setdefault("items", []).append(item)
+                existing_values.add(value.lower())
+
     async def generate_tailored_cv(self, user_id: uuid.UUID) -> TailoredCV:
         """Generate the initial tailored CV from the user's latest analysis.
 
@@ -214,6 +406,21 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
         # ── Factual validation (deterministic, no LLM call) ──────────────────
         self._run_validation(rewritten, cv_text)
 
+        # ── Candidate-confirmed carry-over from the latest prior version ────
+        # A fresh LLM regeneration has no memory of prior versions; any
+        # competency item the candidate confirmed via the visual editor
+        # must survive into the new version.
+        latest_prior = await self.repository.get_latest_for_user(user_id)
+        if latest_prior is not None:
+            self._carry_over_candidate_confirmed(latest_prior.content, rewritten)
+
+        # ── Evidence-based competency substitution ────────────────────────────
+        # Replace unsupported competency-section claims with evidence-based
+        # ones derived from the candidate's own CV, then re-validate once.
+        self._apply_competency_substitution(rewritten, cv_text)
+        if rewritten.get("competency_replacements"):
+            self._run_validation(rewritten, cv_text)
+
         # Determine version number
         max_version = await self.repository.get_max_version_number(user_id)
         version_number = max_version + 1
@@ -294,6 +501,14 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
         # CV resolved above — no second lookup needed.
         self._run_validation(edited, original_cv_text)
 
+        # Evidence-based competency substitution: replace any unsupported
+        # competency the LLM editor introduced, carrying over the prior
+        # version's candidate-confirmed competency items.
+        self._carry_over_candidate_confirmed(latest.content, edited)
+        self._apply_competency_substitution(edited, original_cv_text)
+        if edited.get("competency_replacements"):
+            self._run_validation(edited, original_cv_text)
+
         max_version = await self.repository.get_max_version_number(user_id)
         version_number = max_version + 1
 
@@ -345,6 +560,24 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
         # Resolve source document from the analysis that produced this CV
         # version, not from whatever CV has been uploaded most recently.
         original_cv_text = await self._resolve_original_cv_text(user_id, current)
+
+        # Mark candidate-edited competency items as candidate_confirmed so
+        # they survive regeneration via _carry_over_candidate_confirmed.
+        for section in content.get("sections", []):
+            if not isinstance(section, dict) or not self._is_competency_section(section):
+                continue
+            new_items: list[Any] = []
+            for item in section.get("items") or []:
+                if isinstance(item, str) and item.strip():
+                    new_items.append({"value": item.strip(), "source": "candidate_confirmed"})
+                elif isinstance(item, dict):
+                    if item.get("source") != "candidate_confirmed":
+                        item["source"] = "candidate_confirmed"
+                    new_items.append(item)
+                else:
+                    new_items.append(item)
+            section["items"] = new_items
+
         self._run_validation(content, original_cv_text)
 
         version_number = await self.repository.get_max_version_number(user_id) + 1

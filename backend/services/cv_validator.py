@@ -494,6 +494,424 @@ def _extract_education_section_text(cv_text: str) -> str:
     return "\n".join(education_lines)
 
 
+# ── Skills-section extraction (competency substitution evidence) ─────────────
+
+# Headings that identify a skills/competencies section in the original CV.
+_SKILLS_HEADINGS_RE = re.compile(
+    r"^(core\s+competencies|competencies|key\s+competencies|skills"
+    r"|core\s+skills|key\s+skills|technical\s+skills|professional\s+skills"
+    r"|areas\s+of\s+expertise|expertise)\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_skills_section_items(cv_text: str) -> list[str]:
+    """Return the individual skill/competency strings from the original CV's
+    skills or competencies section.
+
+    Recognises headings like SKILLS, CORE COMPETENCIES, COMPETENCIES.  After
+    the heading, items are collected until the next recognised section
+    heading.  Both comma/semicolon-separated lists and bullet/line-separated
+    items are supported.  Returns an empty list when no skills section
+    heading is found.
+    """
+    # Vocabulary of words allowed in OTHER section headings — used to close
+    # the skills window.  A line closes the window only when EVERY word is
+    # a known heading word or connector.
+    _OTHER_HEADING_WORDS = frozenset({
+        "experience", "professional", "work", "employment", "career",
+        "training", "relevant", "certificates", "certifications",
+        "education", "qualifications", "summary", "profile", "objective",
+        "languages", "volunteer", "awards", "publications",
+        "projects", "interests", "memberships", "references",
+        "history", "records", "development", "courses", "course",
+        "academic", "background",
+    })
+    _CONNECTORS = frozenset({"and", "the", "of", "for", "&"})
+
+    lines = cv_text.splitlines()
+    items: list[str] = []
+    in_skills = False
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        is_short = len(stripped) <= 60
+        is_bullet = _is_bullet_line(stripped)
+        has_year = bool(_YEAR_RE.search(stripped))
+
+        if is_short and not is_bullet and not has_year:
+            heading_candidate = stripped.rstrip(":").strip()
+            if _SKILLS_HEADINGS_RE.match(heading_candidate):
+                in_skills = True
+                continue
+            words = re.findall(r"[a-z0-9&]+", heading_candidate.lower())
+            if words and all(
+                w in _OTHER_HEADING_WORDS or w in _CONNECTORS for w in words
+            ):
+                in_skills = False
+                continue
+
+        if in_skills:
+            # A very long line is likely body prose, not another heading —
+            # treat it as skills content (split below).
+            if is_bullet:
+                items.append(stripped.lstrip("•*o-").strip())
+            else:
+                items.append(stripped)
+
+    # Split comma/semicolon-separated entries into individual skills.
+    split_items: list[str] = []
+    for entry in items:
+        for part in re.split(r"[;,]", entry):
+            part = part.strip()
+            if part and len(part) > 1:
+                split_items.append(part)
+    return split_items
+
+
+# ── Evidence-based competency substitution ──────────────────────────────────
+
+# Domain clusters: map an unsupported competency's topic tokens to groups of
+# evidence tokens that signal a related competency area.  This is a generic
+# office/business domain map, NOT a list of suggested competencies — the actual
+# suggested phrases are always derived from the candidate's own CV evidence
+# lines via token overlap.
+_TOPIC_CLUSTERS: list[dict[str, frozenset[str]]] = [
+    {
+        "name": "office_communication",
+        "signals": frozenset({
+            "reception", "visitor", "front", "desk", "greeting", "greet",
+            "receptionist", "switchboard", "telephone", "phone", "calls",
+            "correspondence", "email", "inquiries", "communication",
+            "communications", "clients", "client", "office",
+        }),
+        "evidence": frozenset({
+            "inquiries", "correspondence", "email", "phone", "clients",
+            "client", "communication", "communications", "office",
+            "contact", "relationship", "reports", "reporting",
+            "schedules", "scheduling", "operations", "logistics",
+            "records", "contracts", "agreements",
+        }),
+    },
+    {
+        "name": "office_administration",
+        "signals": frozenset({
+            "administration", "administrative", "office", "operations",
+            "reception", "filing", "records", "secretarial", "clerical",
+        }),
+        "evidence": frozenset({
+            "operations", "records", "payroll", "filing", "office",
+            "logistics", "fleet", "contracts", "agreements", "financial",
+            "reporting", "reports", "schedules", "scheduling", "processes",
+            "workshops", "administration",
+        }),
+    },
+    {
+        "name": "recruitment_hr",
+        "signals": frozenset({
+            "recruitment", "recruiting", "onboarding", "hr", "human",
+            "resources", "hiring", "staffing", "personnel",
+        }),
+        "evidence": frozenset({
+            "recruitment", "sourcing", "onboarding", "orientation",
+            "employment", "contracts", "attendance", "performance",
+            "staff", "grievance", "disciplinary", "safety", "hris",
+        }),
+    },
+    {
+        "name": "finance_records",
+        "signals": frozenset({
+            "finance", "financial", "bookkeeping", "accounts", "payroll",
+            "audit", "auditing", "verification", "tax", "statutory",
+        }),
+        "evidence": frozenset({
+            "financial", "verification", "payroll", "audit", "auditing",
+            "reporting", "analysis", "internal", "controls", "records",
+            "excel", "bi",
+        }),
+    },
+    {
+        "name": "coordination",
+        "signals": frozenset({
+            "coordination", "coordinating", "scheduling", "logistics",
+            "workshops", "events", "meetings", "diary",
+        }),
+        "evidence": frozenset({
+            "coordinate", "schedules", "scheduling", "workshops",
+            "logistics", "fleet", "operations", "professional",
+        }),
+    },
+    {
+        "name": "research_analysis",
+        "signals": frozenset({
+            "research", "analysis", "analytics", "data", "insights",
+            "reporting",
+        }),
+        "evidence": frozenset({
+            "research", "analysis", "data", "excel", "bi", "reporting",
+            "reports", "audit", "market",
+        }),
+    },
+]
+
+# Tokens that must NEVER appear in a suggested replacement — statutory
+# registrations and job-specific duties the candidate has no evidence for.
+_FORBIDDEN_REPLACEMENT_TOKENS = frozenset({
+    "napsa", "nhima", "tpin", "statutory", "registration", "registrations",
+    "reception", "visitor", "visitors", "front", "desk", "receptionist",
+    "switchboard", "zec", "zra", "kra", "pin",
+})
+
+# Words stripped from an evidence line when building a suggested competency
+# phrase — employer names, dates, and connective filler.
+_PHRASE_FILLER = frozenset({
+    "and", "the", "of", "for", "via", "per", "with", "in", "at", "on",
+    "to", "from", "by", "a", "an", "or",
+})
+
+# Leading verb stems that should never open a competency phrase (the phrase
+# reads as a duty, not a competency).  These are removed before window
+# building, same as the duty stopwords but broader for phrase purposes.
+_PHRASE_VERBS = frozenset({
+    "draft", "drafts", "prepare", "conduct", "streamline", "streamlines",
+    "use", "uses", "used", "maintain", "maintains", "manage", "manages",
+    "coordinate", "coordinates", "coordinate", "provide", "provides",
+    "handle", "handles", "perform", "performs", "support", "supports",
+    "process", "processes", "analyse", "analyze", "review", "reviews",
+    "develop", "develops", "deliver", "delivers", "run", "runs",
+    "keep", "keeps", "track", "tracks", "monitor", "monitors",
+    "daily", "primary", "point",
+})
+
+
+def _evidence_phrase_tokens(line: str) -> list[str]:
+    """Extract title-able content tokens from an evidence line.
+
+    Removes date fragments, employer tokens, and connective filler,
+    keeping nouns/verbs that can form a competency phrase.
+    """
+    # Strip date-like fragments (e.g. "Jun 2019 - Present", "(2021 - 2022)").
+    line = re.sub(
+        r"\(?[A-Za-z]{3,9}\s+\d{4}\s*[-–—to]*\s*(\d{4}|[A-Za-z]{3,9})?\)?",
+        " ",
+        line,
+    )
+    line = re.sub(r"\b(19|20)\d{2}\b", " ", line)
+    words = re.findall(r"[A-Za-z]+", line)
+    kept: list[str] = []
+    for w in words:
+        lw = w.lower()
+        if lw in _PHRASE_FILLER or len(lw) < 3:
+            continue
+        kept.append(w)
+    return kept
+
+
+def _phrase_supported(phrase: str, original_cv_text: str) -> bool:
+    """Check whether every claim token of *phrase* is evidenced in the CV.
+
+    This is the same standard the validator applies to competency claims, so
+    a suggested replacement passes exactly the check that rejected the
+    original phrase.
+    """
+    ptoks = _claim_tokens(phrase)
+    if not ptoks:
+        return False
+    orig_lower = original_cv_text.lower()
+    return all(t in orig_lower for t in ptoks)
+
+
+class CompetencySubstitutor:
+    """Deterministic, evidence-based competency substitution engine.
+
+    Given an unsupported competency phrase and the original CV text, derives
+    suggested replacement phrases from the candidate's own CV evidence
+    (employment-entry lines and skills-section items).  Suggestions:
+
+    - are generic (no employer attribution);
+    - pass the same ``_claim_tokens`` evidence check that flagged the
+      unsupported phrase;
+    - never contain forbidden tokens (reception/visitor/statutory terms);
+    - are ranked by token overlap with the unsupported phrase's topic.
+    """
+
+    MIN_EVIDENCE_TOKENS: int = 1
+    MAX_SUGGESTIONS: int = 3
+
+    @classmethod
+    def _build_candidate_phrases(
+        cls, original_cv_text: str
+    ) -> list[tuple[str, str]]:
+        """Derive (phrase, evidence) candidates from the CV's own evidence.
+
+        Sources: every employment-entry line and every skills-section item.
+        The phrase is built from the line's title-able tokens, capitalised.
+        """
+        evidence_sources: list[str] = []
+
+        # Employment entry lines (role lines, duty bullets, employer lines).
+        for entry in _extract_employment_entries(original_cv_text):
+            for line in entry:
+                stripped = line.strip()
+                if stripped:
+                    evidence_sources.append(stripped)
+
+        # Skills-section items.
+        for skill in _extract_skills_section_items(original_cv_text):
+            evidence_sources.append(skill)
+
+        # Collect employer tokens from employer-name lines ONLY (first
+        # non-bullet, non-date line of each entry), so that duty-bullet
+        # words like "operations", "contracts", "records" are NOT excluded
+        # from competency phrases.
+        employer_name_tokens: set[str] = set()
+        for entry in _extract_employment_entries(original_cv_text):
+            for line in entry:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if _is_bullet_line(stripped):
+                    continue
+                # First non-bullet line of the entry is the employer/role line.
+                employer_name_tokens |= _employer_tokens(stripped)
+                # Also strip the role title words to avoid them in phrases.
+                # Role line often looks like "Title | dates" or "Title, dates".
+                role_part = re.split(r"[|,]", stripped)[0].strip()
+                words = re.findall(r"[a-z]+", role_part.lower())
+                employer_name_tokens |= {w for w in words if len(w) >= 3}
+                break  # only the first non-bullet line
+
+        # Tokens we should NEVER include in a competency phrase because they
+        # carry no semantic competency value (company suffixes, geo words,
+        # name connectors, role/employer name fragments).
+        _not_phrase = (
+            employer_name_tokens
+            | _COMPANY_SUFFIXES
+            | _GEO_WORDS
+            | _NAME_CONNECTORS
+        )
+
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for line in evidence_sources:
+            toks = _evidence_phrase_tokens(line)
+            if not toks:
+                continue
+            # Drop tokens that are employer/role name fragments, company
+            # suffixes, generic duty words, soft-skill prose, and leading
+            # verb stems (a competency is a noun phrase, not a duty action).
+            content = [
+                w for w in toks if w.lower() not in _not_phrase
+                and w.lower() not in _DUTY_STOPWORDS
+                and w.lower() not in _SOFT_SKILL_WORDS
+                and w.lower() not in _PHRASE_VERBS
+            ]
+            if len(content) < 2:
+                continue
+            # Build phrases from token windows of 2–3 consecutive content
+            # tokens, title-cased.
+            lower_content = [w.lower() for w in content]
+            for window_size in (3, 2):
+                for start in range(0, len(lower_content) - window_size + 1):
+                    window = lower_content[start:start + window_size]
+                    if any(t in _FORBIDDEN_REPLACEMENT_TOKENS for t in window):
+                        continue
+                    if any(t in _COMPANY_SUFFIXES for t in window):
+                        continue
+                    phrase = " ".join(
+                        w.capitalize() if w not in ("bi", "hr", "hris", "crm", "erp")
+                        else w.upper()
+                        for w in window
+                    )
+                    if phrase.lower() in seen:
+                        continue
+                    seen.add(phrase.lower())
+                    candidates.append((phrase, line))
+        return candidates
+
+    @classmethod
+    def suggest_replacements(
+        cls,
+        unsupported_phrase: str,
+        original_cv_text: str,
+        existing_suggestions: list[str] | None = None,
+    ) -> list[dict[str, str]]:
+        """Return evidence-based replacement suggestions for *phrase*.
+
+        Each entry: ``{"unsupported", "suggested", "evidence"}`` where
+        ``evidence`` is the original CV line the suggestion was derived from.
+        Returns an empty list when no evidenced replacement can be found.
+        """
+        if not original_cv_text or not original_cv_text.strip():
+            return []
+
+        ptoks = _claim_tokens(unsupported_phrase)
+        if not ptoks:
+            return []
+
+        # Determine which topic clusters the unsupported phrase belongs to,
+        # so related evidence is preferred over unrelated evidence.
+        topic_signals: set[str] = set()
+        for cluster in _TOPIC_CLUSTERS:
+            if ptoks & cluster["signals"]:
+                topic_signals |= cluster["evidence"]
+
+        taken = {
+            s.lower() for s in (existing_suggestions or [])
+        }
+
+        scored: list[tuple[float, str, str]] = []
+        for phrase, evidence_line in cls._build_candidate_phrases(original_cv_text):
+            if phrase.lower() in taken:
+                continue
+            # The suggestion must itself pass the evidence check.
+            if not _phrase_supported(phrase, original_cv_text):
+                continue
+            # Must not contain forbidden tokens.
+            ph_toks = _claim_tokens(phrase)
+            if not ph_toks or (ph_toks & _FORBIDDEN_REPLACEMENT_TOKENS):
+                continue
+            # Must not duplicate the unsupported phrase itself.
+            if ph_toks == ptoks:
+                continue
+            # Score: overlap between the suggestion's tokens and the topic
+            # signals derived from the unsupported phrase (higher is better),
+            # plus direct overlap with the unsupported phrase's tokens.
+            overlap = len(ph_toks & ptoks)
+            topic_overlap = len(ph_toks & topic_signals)
+            # Slightly prefer multi-token phrases (more specific).
+            score = 2.0 * topic_overlap + overlap + 0.2 * len(ph_toks)
+            if score <= 0:
+                continue
+            scored.append((score, phrase, evidence_line))
+
+        # Sort by score descending, keep the top few, and prefer distinct
+        # token sets (avoid near-duplicate suggestions).
+        scored.sort(key=lambda t: t[0], reverse=True)
+        results: list[dict[str, str]] = []
+        used_token_sets: list[set[str]] = []
+        for score, phrase, evidence_line in scored:
+            ph_toks = _claim_tokens(phrase)
+            # Skip near-duplicates (>= 2/3 token overlap with an accepted one).
+            if any(
+                len(ph_toks & u) / max(1, len(ph_toks | u)) >= 0.6
+                for u in used_token_sets
+            ):
+                continue
+            used_token_sets.append(set(ph_toks))
+            results.append({
+                "unsupported": unsupported_phrase,
+                "suggested": phrase,
+                "evidence": evidence_line.strip(),
+            })
+            if len(results) >= cls.MAX_SUGGESTIONS:
+                break
+        return results
+
+
 # ── Placeholder detection ────────────────────────────────────────────────────
 
 # Common placeholder values that LLMs emit when they don't have real data.
@@ -769,9 +1187,8 @@ class CVValidator:
             # evidence, so the check is against the full CV.  Claims whose
             # meaningful tokens appear nowhere in the CV are unsupported.
             sec_identity = f"{sec_heading} {sec_type}".lower()
-            is_claim_section = (
-                sec_type == "summary" or "competenc" in sec_identity
-            )
+            is_competency_section = "competenc" in sec_identity
+            is_claim_section = sec_type == "summary" or is_competency_section
             if is_claim_section:
                 claim_texts: list[str] = []
                 if content:
@@ -784,9 +1201,16 @@ class CVValidator:
                     if isinstance(c_item, str) and c_item.strip():
                         claim_texts.append(c_item.strip())
                     elif isinstance(c_item, dict):
-                        for v in c_item.values():
-                            if isinstance(v, str) and v.strip():
-                                claim_texts.append(v.strip())
+                        # Only check the competency value/name, not metadata
+                        # fields like 'source', 'type', 'id', etc.
+                        v = str(
+                            c_item.get("value")
+                            or c_item.get("name")
+                            or c_item.get("text")
+                            or ""
+                        ).strip()
+                        if v:
+                            claim_texts.append(v)
 
                 orig_lower = orig.lower()
                 for phrase in claim_texts:
@@ -800,6 +1224,8 @@ class CVValidator:
                     # checkable on their own.
                     words = re.findall(r"[A-Za-z]+", phrase)
                     acronyms = [w for w in words if _is_acronym(w)]
+                    # Use the section-appropriate label prefix.
+                    claim_label = "Competency claim" if is_competency_section else "Summary claim"
                     if acronyms and any(a.lower() not in orig_lower for a in acronyms):
                         missing = ", ".join(
                             a for a in acronyms if a.lower() not in orig_lower
@@ -807,7 +1233,7 @@ class CVValidator:
                         f = {
                             "section": sec_heading,
                             "section_index": sec_idx,
-                            "claim": f"Summary claim: {phrase!r}",
+                            "claim": f"{claim_label}: {phrase!r}",
                             "classification": "unsupported",
                             "detail": (
                                 f"Claim mentions '{missing}' which appears nowhere "
@@ -821,7 +1247,7 @@ class CVValidator:
                         f = {
                             "section": sec_heading,
                             "section_index": sec_idx,
-                            "claim": f"Summary claim: {phrase!r}",
+                            "claim": f"{claim_label}: {phrase!r}",
                             "classification": "unsupported",
                             "detail": (
                                 f"Claim '{phrase.strip()}' has no supporting "
@@ -1451,4 +1877,11 @@ class CVValidator:
         return findings
 
 
-__all__ = ["CVValidator", "CVValidationResult"]
+__all__ = [
+    "CVValidator",
+    "CVValidationResult",
+    "CompetencySubstitutor",
+    "_extract_skills_section_items",
+    "_claim_tokens",
+    "_phrase_supported",
+]

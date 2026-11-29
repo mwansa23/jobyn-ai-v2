@@ -78,6 +78,17 @@ def generate_docx(cv_content: dict[str, Any]) -> bytes:
             content = (section_data.get("content") or "").strip()
             items = section_data.get("items") or []
 
+            # ── Skip completely empty sections ───────────────────────
+            # A section with no heading, no content, and no items is a
+            # rendering artefact that should produce no output at all
+            # (no blank heading, no large gap).
+            if not heading and not content and not items:
+                continue
+            # A headed section with no items and no content omits only the
+            # body — the heading itself is also dropped to avoid orphan titles.
+            if heading and not content and not items:
+                continue
+
             # ── Section heading ──────────────────────────────────────
             if heading:
                 h = doc.add_paragraph(heading)
@@ -268,6 +279,12 @@ def generate_pdf(cv_content: dict[str, Any]) -> bytes:
             section_type = section_data.get("type", "other")
             content = (section_data.get("content") or "").strip()
             items = section_data.get("items") or []
+
+            # ── Skip completely empty sections ───────────────────────
+            if not heading and not content and not items:
+                continue
+            if heading and not content and not items:
+                continue
 
             # ── Section heading ──────────────────────────────────────
             if heading:
