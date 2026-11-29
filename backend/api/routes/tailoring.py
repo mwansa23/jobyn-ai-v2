@@ -90,8 +90,9 @@ def _check_export_allowed(cv: Any) -> None:
        → **block 422** (incomplete record; must regenerate/re-edit).
     4. ``skipped: True`` (validation crashed at save time)
        → **block 422** (unverified content; must regenerate/re-edit).
-    5. ``is_valid: False`` (confirmed unsupported claims)
-       → **block 422**.
+    5. ``is_valid: False`` (findings exist)
+       → **allow** (advisory mode — findings are shown to the candidate but
+       do not block the download).
     6. ``is_valid: True``, ``skipped: False`` or absent with valid structure
        (clean or warnings-only)
        → **allow**.
@@ -170,15 +171,7 @@ def _check_export_allowed(cv: Any) -> None:
             ),
         )
 
-    if not validation.get("is_valid", True):
-        summary = validation.get("validation_summary", "")
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=(
-                "This CV version contains unsupported claims and cannot be exported. "
-                + (summary if summary else "Review the validation findings and edit before exporting.")
-            ),
-        )
+
 
 
 def _get_service(session: AsyncSession = Depends(get_session)) -> TailoringService:

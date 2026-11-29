@@ -394,15 +394,15 @@ class TestVisualEditSaveRerunsValidation:
 
 
 # ---------------------------------------------------------------------------
-# Test 5: export blocked when unsupported claims remain
+# Test 5: export allowed with unsupported claims (advisory mode)
 # ---------------------------------------------------------------------------
 
 class TestExportBlockedWhenUnsupportedClaimsRemain:
-    """_check_export_allowed must raise HTTP 422 when is_valid=False."""
+    """In advisory mode, is_valid=False no longer blocks export.
+    Download is allowed; findings are shown as suggestions to the candidate."""
 
-    def test_check_export_allowed_raises_on_invalid(self):
-        import fastapi
-
+    def test_check_export_allowed_does_not_raise_on_invalid(self):
+        """Advisory mode: a CV with is_valid=False must NOT be blocked."""
         cv = _mock_cv({
             "validation": {
                 "is_valid": False,
@@ -421,14 +421,12 @@ class TestExportBlockedWhenUnsupportedClaimsRemain:
                 "validation_summary": "1 unsupported claim(s) detected.",
             }
         })
-        with pytest.raises(fastapi.HTTPException) as exc_info:
-            _check_export_allowed(cv)
-        assert exc_info.value.status_code == 422
+        # Must NOT raise — advisory mode allows export.
+        _check_export_allowed(cv)
 
-    def test_six_unsupported_claims_all_block_export(self):
-        """The Huachen scenario with 6 unsupported claims must block export."""
-        import fastapi
-
+    def test_six_unsupported_claims_allow_export(self):
+        """Advisory mode: the Huachen scenario with 6 unsupported claims
+        must allow export (findings are displayed as suggestions)."""
         claims = [
             "Summary claim: 'Coordinating staff transport'",
             "Summary claim: 'Maintaining attendance records'",
@@ -451,9 +449,8 @@ class TestExportBlockedWhenUnsupportedClaimsRemain:
                 "validation_summary": "6 unsupported claim(s) detected.",
             }
         })
-        with pytest.raises(fastapi.HTTPException) as exc_info:
-            _check_export_allowed(cv)
-        assert exc_info.value.status_code == 422
+        # Must NOT raise.
+        _check_export_allowed(cv)
 
 
 # ---------------------------------------------------------------------------

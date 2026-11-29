@@ -774,10 +774,9 @@ class TestExportGuardAfterSubstitution:
         # acceptable — just document it; the guard correctly blocks export.
 
     def test_unsupported_validation_blocks_export_guard(self):
-        """A CV with is_valid=False must still be blocked by the export guard —
-        the guard itself is not weakened."""
+        """Advisory mode: a CV with is_valid=False must NOT be blocked by the
+        export guard — findings are shown as suggestions but do not prevent download."""
         from backend.api.routes.tailoring import _check_export_allowed
-        import fastapi
 
         cv = MagicMock()
         cv.created_at = datetime.datetime(2026, 11, 20, tzinfo=datetime.timezone.utc)
@@ -793,9 +792,8 @@ class TestExportGuardAfterSubstitution:
                 "validation_summary": "1 unsupported claim(s) detected.",
             }
         }
-        with pytest.raises(fastapi.HTTPException) as exc_info:
-            _check_export_allowed(cv)
-        assert exc_info.value.status_code == 422
+        # Must NOT raise in advisory mode.
+        _check_export_allowed(cv)
 
 
 # ---------------------------------------------------------------------------
