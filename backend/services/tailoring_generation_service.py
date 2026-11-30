@@ -135,6 +135,162 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
         sec_type = str(section.get("type") or "").lower()
         return "competenc" in heading or "competenc" in sec_type
 
+    # ---------------------------------------------------------------------------
+    # References-section guarantee
+    # ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _ensure_references_section(content: dict[str, Any], cv_text: str) -> None:
+        """Guarantee exactly one references section at the end of the CV.
+
+        If the LLM produced a references section (type ``'other'`` with a
+        heading or content that mentions references, or type ``'references'``),
+        keep it exactly as-is and do nothing.
+
+        If no references section is found, examine *cv_text*:
+        - If the original CV contained actual referee data (names, titles,
+          contact lines, or the word "referees"/"references" as a heading),
+          extract those lines and append a section with that content.
+        - Otherwise append a default section with
+          ``content = "Available upon request."``.
+
+        If, somehow, two references sections already exist (edge case from
+        duplicate LLM output), merge them into one.
+        """
+        sections: list[dict[str, Any]] = content.get("sections", [])
+
+        # ── Patterns for detecting references sections ──────────────────────
+        _REF_HEADING_RE = re.compile(r"reference", re.IGNORECASE)
+        _AVAIL_RE = re.compile(r"available\s+upon\s+request", re.IGNORECASE)
+        # Referee-line heuristic: a line that contains a word boundary around
+        # "tel", "email", "@", "director", "manager", "officer", "hr", "head",
+        # or looks like "Name, Title, Organisation".
+        _REFEREE_LINE_RE = re.compile(
+            r"(?:tel|phone|email|@|\bhr\b|\bdirector\b|\bmanager\b|\bofficer\b"
+            r"|\bhead\b|\bconsultant\b|\bsupervisor\b|\bcoordinator\b)",
+            re.IGNORECASE,
+        )
+
+        def _is_references_section(sec: dict[str, Any]) -> bool:
+            sec_type = str(sec.get("type") or "").lower()
+            if sec_type == "references":
+                return True
+            if sec_type != "other":
+                return False
+            heading = str(sec.get("heading") or "")
+            if _REF_HEADING_RE.search(heading):
+                return True
+            content_text = str(sec.get("content") or "")
+            if _AVAIL_RE.search(content_text):
+                return True
+            # Check items for referee-like patterns
+            for item in sec.get("items") or []:
+                item_str = str(item) if isinstance(item, str) else str(item.get("value") or "")
+                if _REFEREE_LINE_RE.search(item_str):
+                    return True
+            if _REFEREE_LINE_RE.search(content_text):
+                return True
+            return False
+
+        ref_indices = [i for i, s in enumerate(sections) if _is_references_section(s)]
+
+        if len(ref_indices) >= 2:
+            # Merge: keep the first, absorb unique content from subsequent ones.
+            primary = sections[ref_indices[0]]
+            for dup_idx in reversed(ref_indices[1:]):
+                dup = sections.pop(dup_idx)
+                # Merge content if the duplicate has text the primary lacks.
+                dup_content = str(dup.get("content") or "").strip()
+                primary_content = str(primary.get("content") or "").strip()
+                if dup_content and dup_content not in primary_content:
+                    primary["content"] = (
+                        (primary_content + "\n" + dup_content).strip()
+                        if primary_content
+                        else dup_content
+                    )
+                # Merge items too.
+                existing_items = {
+                    str(i) if isinstance(i, str) else str(i.get("value") or "")
+                    for i in (primary.get("items") or [])
+                }
+                for item in dup.get("items") or []:
+                    item_str = str(item) if isinstance(item, str) else str(item.get("value") or "")
+                    if item_str and item_str not in existing_items:
+                        primary.setdefault("items", []).append(item)
+                        existing_items.add(item_str)
+            # Move the merged primary to the end.
+            primary_section = sections.pop(ref_indices[0])
+            sections.append(primary_section)
+            content["sections"] = sections
+            return
+
+        if len(ref_indices) == 1:
+            # Already have exactly one — move to end if not already there.
+            idx = ref_indices[0]
+            if idx != len(sections) - 1:
+                ref_section = sections.pop(idx)
+                sections.append(ref_section)
+            content["sections"] = sections
+            return
+
+        # ── No references section found — check the original CV text ────────
+        ref_lines: list[str] = []
+        in_ref_block = False
+        _REF_SECTION_HEADING_RE = re.compile(
+            r"^(?:references?|referees?)\s*:?\s*$", re.IGNORECASE
+        )
+        # Pattern to detect lines that look like contact info (name headers,
+        # email-only lines, phone-only lines) which should NOT be treated as
+        # referee entries outside a dedicated references block.
+        _CONTACT_ONLY_RE = re.compile(
+            r"^[^,]+@[^,]+$"  # single email with no comma-separated context
+            r"|^\+?[\d\s\-()]{7,}$",  # phone number only
+            re.IGNORECASE,
+        )
+
+        for line in cv_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if _REF_SECTION_HEADING_RE.match(stripped):
+                in_ref_block = True
+                continue
+            if _AVAIL_RE.search(stripped):
+                ref_lines.append(stripped)
+                in_ref_block = False
+                break
+            if in_ref_block:
+                ref_lines.append(stripped)
+            # Outside a named references block: only pick up lines that look
+            # like a full referee entry (name + title/org + contact on one line,
+            # i.e. contains a comma AND a referee-role keyword).
+            elif (
+                "," in stripped
+                and _REFEREE_LINE_RE.search(stripped)
+                and not _CONTACT_ONLY_RE.match(stripped)
+            ):
+                ref_lines.append(stripped)
+
+        if ref_lines:
+            new_section: dict[str, Any] = {
+                "heading": "References",
+                "type": "other",
+                "content": " ".join(ref_lines),
+                "items": [],
+                "source": "original",
+            }
+        else:
+            new_section = {
+                "heading": "References",
+                "type": "other",
+                "content": "Available upon request.",
+                "items": [],
+                "source": "original",
+            }
+
+        sections.append(new_section)
+        content["sections"] = sections
+
     def _apply_competency_substitution(
         self,
         content: dict[str, Any],
@@ -402,6 +558,12 @@ class TailoringGenerationService(BaseService[TailoredCVRepository]):
         # Strip it from the content dict before persistence so it does not
         # leak through TailoredCVRead or document export responses.
         rewritten.pop("_missing_sections", None)
+
+        # ── References-section guarantee ──────────────────────────────────────
+        # Ensure the generated CV always has exactly one references section at
+        # the end, either preserving what the LLM produced or extracting/
+        # defaulting from the source CV text.
+        self._ensure_references_section(rewritten, cv_text)
 
         # ── Factual validation (deterministic, no LLM call) ──────────────────
         self._run_validation(rewritten, cv_text)
