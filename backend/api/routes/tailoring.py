@@ -8,6 +8,7 @@ at the repository level.
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import uuid
 from copy import deepcopy
@@ -39,6 +40,7 @@ from backend.services.application_package import (
     MAX_SUPPORTING_DOCUMENT_BYTES,
     ApplicationPackageError,
     PackageType,
+    build_ordered_package,
     create_application_package,
 )
 from backend.services.tailoring_service import TailoringService, TailoringUploadError
@@ -949,6 +951,198 @@ async def export_application_package(
             supporting_documents=uploaded_documents,
         )
     except ApplicationPackageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post(
+    "/application-package/build",
+    summary="Build an ordered application PDF package",
+)
+async def build_application_package(
+    cover_letter: str | None = Form(default=None),
+    include_cv: bool = Form(default=True),
+    cv_id: str | None = Form(default=None),
+    supporting_documents: list[UploadFile] | None = File(default=None),
+    document_order: str | None = Form(default=None),
+    current_user: User = Depends(get_current_user),
+    service: TailoringGenerationService = Depends(_get_generation_service),
+) -> Response:
+    """Build a merged PDF from an ordered list of application documents.
+
+    Accepts cover letter text, an optional tailored CV (by cv_id or latest),
+    and optional supporting document uploads (PDF / JPG / JPEG / PNG).
+    ``document_order`` is a JSON array of ``{name, type, included}`` objects
+    that determines the order and inclusion of each document in the final PDF.
+    """
+    import json as _json
+
+    # ── 1. Load tailored CV if requested ─────────────────────────────────
+    cv_content: dict[str, Any] | None = None
+    candidate_name = ""
+
+    if include_cv:
+        if cv_id:
+            try:
+                cv_uuid = uuid.UUID(cv_id)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="cv_id is not a valid UUID.",
+                )
+            cv = await service.get_owned_by_id(cv_uuid, current_user.id)
+            if cv is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Tailored CV not found.",
+                )
+        else:
+            cv = await service.get_latest_for_user(current_user.id)
+            if cv is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="No tailored CV found. Generate one first.",
+                )
+
+        _check_export_allowed(cv)
+        cv_content = cv.content
+
+        # Extract candidate name from first line of contact section.
+        sections = (cv_content or {}).get("sections", [])
+        if sections:
+            first_section = sections[0]
+            raw_content = (first_section.get("content") or "").strip()
+            first_line = next(
+                (line.strip() for line in raw_content.split("\n") if line.strip()),
+                "",
+            )
+            candidate_name = first_line
+
+    # ── 2. Read uploaded file bytes ───────────────────────────────────────
+    upload_map: dict[str, bytes] = {}  # original_filename → bytes
+    for upload in supporting_documents or []:
+        filename = _safe_filename(upload.filename or "supporting-document")
+        content = await upload.read(MAX_SUPPORTING_DOCUMENT_BYTES + 1)
+        if len(content) > MAX_SUPPORTING_DOCUMENT_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"'{filename}' exceeds the 10 MB per-file limit.",
+            )
+        # Use original filename as key; if duplicate, last one wins (acceptable).
+        upload_map[filename] = content
+
+    # ── 3. Parse document_order ───────────────────────────────────────────
+    order_entries: list[dict] = []
+    if document_order:
+        try:
+            parsed = _json.loads(document_order)
+            if isinstance(parsed, list):
+                order_entries = parsed
+        except (ValueError, TypeError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="document_order is not valid JSON.",
+            )
+
+    # ── 4. Build the documents list ───────────────────────────────────────
+    # If document_order was supplied, use it to drive ordering and inclusion.
+    # Otherwise, fall back to: cover letter → CV → uploads in received order.
+    if order_entries:
+        documents: list[dict] = []
+        upload_names = list(upload_map.keys())
+        upload_index = 0
+
+        for entry in order_entries:
+            entry_type = entry.get("type", "upload")
+            included = bool(entry.get("included", True))
+
+            if entry_type == "cover_letter":
+                documents.append(
+                    {
+                        "name": entry.get("name", "Cover Letter"),
+                        "type": "cover_letter",
+                        "included": included,
+                        "cover_letter_text": cover_letter or "",
+                    }
+                )
+            elif entry_type == "cv":
+                documents.append(
+                    {
+                        "name": entry.get("name", "Tailored CV"),
+                        "type": "cv",
+                        "included": included and include_cv,
+                        "cv_content": cv_content,
+                    }
+                )
+            elif entry_type == "upload":
+                # Match upload by name from order entry, or consume next upload.
+                entry_name = entry.get("name", "")
+                if entry_name in upload_map:
+                    raw = upload_map[entry_name]
+                elif upload_index < len(upload_names):
+                    raw = upload_map[upload_names[upload_index]]
+                    upload_index += 1
+                else:
+                    raw = None
+                documents.append(
+                    {
+                        "name": entry_name or "Supporting Document",
+                        "type": "upload",
+                        "included": included,
+                        "content_bytes": raw,
+                    }
+                )
+    else:
+        # Default ordering.
+        documents = []
+        if cover_letter and cover_letter.strip():
+            documents.append(
+                {
+                    "name": "Cover Letter",
+                    "type": "cover_letter",
+                    "included": True,
+                    "cover_letter_text": cover_letter,
+                }
+            )
+        if include_cv and cv_content is not None:
+            documents.append(
+                {
+                    "name": "Tailored CV",
+                    "type": "cv",
+                    "included": True,
+                    "cv_content": cv_content,
+                }
+            )
+        for fname, raw in upload_map.items():
+            documents.append(
+                {
+                    "name": fname,
+                    "type": "upload",
+                    "included": True,
+                    "content_bytes": raw,
+                }
+            )
+
+    # ── 5. Build the package ──────────────────────────────────────────────
+    try:
+        pdf_bytes, filename = build_ordered_package(
+            documents=documents,
+            candidate_name=candidate_name,
+        )
+    except ApplicationPackageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except TailoringGenerationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
