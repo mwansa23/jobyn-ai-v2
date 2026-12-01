@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import io
+import json
 import os
 import struct
 import unittest.mock as mock
@@ -93,9 +94,9 @@ class TestImageConversion:
             _validate_and_convert_supporting_doc,
         )
 
-        fake_docx = b"PK\x03\x04" + b"\x00" * 100  # ZIP magic bytes (docx)
+        fake_exe = b"MZ\x90\x00" + b"\x00" * 100  # Windows PE header
         with pytest.raises(ApplicationPackageError, match="not a supported file type"):
-            _validate_and_convert_supporting_doc("resume.docx", fake_docx)
+            _validate_and_convert_supporting_doc("malware.exe", fake_exe)
 
     def test_image_to_pdf_produces_valid_pdf(self):
         from backend.services.application_package import _image_bytes_to_pdf
@@ -411,3 +412,236 @@ class TestRoutes:
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/pdf"
         assert response.content.startswith(b"%PDF")
+
+
+# ---------------------------------------------------------------------------
+# Tests: DOCX conversion
+# ---------------------------------------------------------------------------
+
+def _make_minimal_docx(
+    *,
+    heading: str = "Test Heading",
+    paragraph: str = "Hello world.",
+    bold_text: str = "",
+    italic_text: str = "",
+    bullet_items: list[str] | None = None,
+    table_data: list[list[str]] | None = None,
+) -> bytes:
+    """Return minimal DOCX bytes built in-memory using python-docx."""
+    from docx import Document as _DocxDocument  # type: ignore[import-untyped]
+
+    doc = _DocxDocument()
+    if heading:
+        doc.add_heading(heading, level=1)
+    if paragraph:
+        doc.add_paragraph(paragraph)
+    if bold_text:
+        p = doc.add_paragraph()
+        run = p.add_run(bold_text)
+        run.bold = True
+    if italic_text:
+        p = doc.add_paragraph()
+        run = p.add_run(italic_text)
+        run.italic = True
+    if bullet_items:
+        for item in bullet_items:
+            doc.add_paragraph(item, style="List Bullet")
+    if table_data:
+        rows = len(table_data)
+        cols = max(len(r) for r in table_data) if table_data else 1
+        tbl = doc.add_table(rows=rows, cols=cols)
+        for r_idx, row_data in enumerate(table_data):
+            for c_idx, cell_text in enumerate(row_data):
+                if c_idx < cols:
+                    tbl.cell(r_idx, c_idx).text = cell_text
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+class TestDocxConversion:
+    def test_docx_magic_bytes_accepted(self):
+        """Valid DOCX (PK header) passes magic-bytes check."""
+        from backend.services.application_package import _validate_and_convert_supporting_doc
+
+        docx_bytes = _make_minimal_docx()
+        result = _validate_and_convert_supporting_doc("cv.docx", docx_bytes)
+        assert result.startswith(b"%PDF"), "Expected PDF output from DOCX input"
+
+    def test_invalid_docx_magic_bytes_rejected(self):
+        """Non-PK bytes with .docx extension raise ApplicationPackageError."""
+        from backend.services.application_package import (
+            ApplicationPackageError,
+            _validate_and_convert_supporting_doc,
+        )
+
+        bad_bytes = b"\x00\x01\x02\x03" + b"\x00" * 100
+        with pytest.raises(ApplicationPackageError, match="does not appear to be a valid Word document"):
+            _validate_and_convert_supporting_doc("cv.docx", bad_bytes)
+
+    def test_docx_to_pdf_produces_valid_pdf(self):
+        """Minimal DOCX with heading, paragraph, and table converts to valid PDF."""
+        from backend.services.application_package import _docx_bytes_to_pdf
+
+        docx_bytes = _make_minimal_docx(
+            heading="My CV",
+            paragraph="Experienced engineer.",
+            table_data=[["Name", "Value"], ["Role", "Engineer"]],
+        )
+        pdf_bytes = _docx_bytes_to_pdf("cv.docx", docx_bytes)
+        assert pdf_bytes.startswith(b"%PDF"), "Result must start with %PDF"
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        assert len(reader.pages) >= 1
+
+    def test_docx_bold_italic_paragraph(self):
+        """DOCX with bold and italic runs converts without exception."""
+        from backend.services.application_package import _docx_bytes_to_pdf
+
+        docx_bytes = _make_minimal_docx(
+            bold_text="Bold text here",
+            italic_text="Italic text here",
+        )
+        pdf_bytes = _docx_bytes_to_pdf("cv.docx", docx_bytes)
+        assert pdf_bytes.startswith(b"%PDF")
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        assert len(reader.pages) >= 1
+
+    def test_docx_bullet_list(self):
+        """DOCX with List Bullet style paragraphs converts to valid PDF."""
+        from backend.services.application_package import _docx_bytes_to_pdf
+
+        docx_bytes = _make_minimal_docx(
+            bullet_items=["Python", "FastAPI", "ReportLab"],
+        )
+        pdf_bytes = _docx_bytes_to_pdf("cv.docx", docx_bytes)
+        assert pdf_bytes.startswith(b"%PDF")
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        assert len(reader.pages) >= 1
+
+    def test_docx_table(self):
+        """DOCX with a 2x3 table converts to valid PDF."""
+        from backend.services.application_package import _docx_bytes_to_pdf
+
+        docx_bytes = _make_minimal_docx(
+            heading="",
+            paragraph="",
+            table_data=[
+                ["Col A", "Col B", "Col C"],
+                ["1", "2", "3"],
+            ],
+        )
+        pdf_bytes = _docx_bytes_to_pdf("cv.docx", docx_bytes)
+        assert pdf_bytes.startswith(b"%PDF")
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        assert len(reader.pages) >= 1
+
+    def test_invalid_docx_content_raises_error(self):
+        """PK header followed by garbage raises ApplicationPackageError."""
+        from backend.services.application_package import (
+            ApplicationPackageError,
+            _docx_bytes_to_pdf,
+        )
+
+        garbage = b"PK\x03\x04" + b"\xff\xfe\xfd" * 50
+        with pytest.raises(ApplicationPackageError):
+            _docx_bytes_to_pdf("bad.docx", garbage)
+
+    def test_docx_in_ordered_package(self):
+        """build_ordered_package with an upload DOCX entry returns a valid PDF."""
+        from backend.services.application_package import build_ordered_package
+
+        docx_bytes = _make_minimal_docx(paragraph="Cover letter content.")
+        docs = [
+            {
+                "name": "cover_letter.docx",
+                "type": "upload",
+                "included": True,
+                "content_bytes": docx_bytes,
+            }
+        ]
+        pdf_bytes, filename = build_ordered_package(documents=docs, candidate_name="Alice")
+        assert pdf_bytes.startswith(b"%PDF")
+        assert "Alice" in filename
+
+    def test_docx_unsupported_format_still_rejected(self):
+        """An .exe extension is still rejected (regression)."""
+        from backend.services.application_package import (
+            ApplicationPackageError,
+            _validate_and_convert_supporting_doc,
+        )
+
+        exe_bytes = b"MZ\x90\x00" + b"\x00" * 100
+        with pytest.raises(ApplicationPackageError, match="not a supported file type"):
+            _validate_and_convert_supporting_doc("payload.exe", exe_bytes)
+
+
+# ---------------------------------------------------------------------------
+# Tests: replacement workflow (route-level)
+# ---------------------------------------------------------------------------
+
+class TestDocxRoutes:
+    def _auth_token(self, client, email: str, password: str = "Secret1234!") -> str | None:
+        client.post("/api/v1/auth/register", json={"email": email, "password": password})
+        login = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+        if login.status_code != 200:
+            return None
+        return login.json().get("access_token")
+
+    def test_build_route_with_uploaded_cv_docx(self, client):
+        """POST /build with a DOCX supporting doc returns 200 PDF."""
+        token = self._auth_token(client, "docx_route@example.com")
+        if not token:
+            pytest.skip("Auth endpoint unavailable")
+
+        docx_bytes = _make_minimal_docx(paragraph="My uploaded CV.")
+        order = json.dumps([
+            {"name": "my_cv.docx", "type": "upload", "included": True}
+        ])
+        response = client.post(
+            "/api/v1/tailoring/application-package/build",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"include_cv": "false", "document_order": order},
+            files={"supporting_documents": ("my_cv.docx", docx_bytes,
+                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/pdf"
+        assert response.content.startswith(b"%PDF")
+
+    def test_build_route_docx_too_large(self, client):
+        """DOCX file > 10 MB returns 413."""
+        token = self._auth_token(client, "docx_large@example.com")
+        if not token:
+            pytest.skip("Auth endpoint unavailable")
+
+        large_content = b"PK\x03\x04" + b"\x00" * (11 * 1024 * 1024)
+        order = json.dumps([
+            {"name": "huge.docx", "type": "upload", "included": True}
+        ])
+        response = client.post(
+            "/api/v1/tailoring/application-package/build",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"include_cv": "false", "document_order": order},
+            files={"supporting_documents": ("huge.docx", large_content,
+                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        assert response.status_code == 413
+
+    def test_build_route_docx_bad_magic_bytes(self, client):
+        """A .docx file with wrong magic bytes returns 422."""
+        token = self._auth_token(client, "docx_bad@example.com")
+        if not token:
+            pytest.skip("Auth endpoint unavailable")
+
+        bad_bytes = b"\x00\x01\x02\x03" + b"\x00" * 100
+        order = json.dumps([
+            {"name": "bad.docx", "type": "upload", "included": True}
+        ])
+        response = client.post(
+            "/api/v1/tailoring/application-package/build",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"include_cv": "false", "document_order": order},
+            files={"supporting_documents": ("bad.docx", bad_bytes,
+                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        )
+        assert response.status_code == 422

@@ -1,4 +1,12 @@
-"""Build downloadable PDF packages for job applications."""
+"""Build downloadable PDF packages for job applications.
+
+DOCX conversion note
+--------------------
+``_docx_bytes_to_pdf`` is a best-effort conversion using python-docx + ReportLab.
+Preserves: headings, paragraphs, bold/italic/underline, bullet lists, tables.
+Does NOT preserve: custom fonts (falls back to standard fonts), embedded images,
+multi-column layouts, complex headers/footers, precise spacing/margins.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +14,7 @@ import io
 import logging
 import re
 from typing import Any, Literal
+from xml.sax.saxutils import escape as _xml_escape
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
@@ -106,6 +115,207 @@ def _image_bytes_to_pdf(filename: str, image_bytes: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# DOCX → PDF conversion
+# ---------------------------------------------------------------------------
+
+def _docx_bytes_to_pdf(filename: str, docx_bytes: bytes) -> bytes:
+    """Convert DOCX bytes to a PDF using python-docx + ReportLab.
+
+    Best-effort conversion using python-docx + ReportLab.
+    Preserves: headings, paragraphs, bold/italic/underline, bullet lists, tables.
+    Does NOT preserve: custom fonts (falls back to standard fonts), embedded images,
+    multi-column layouts, complex headers/footers, precise spacing/margins.
+
+    Returns PDF bytes.
+    Raises ApplicationPackageError if the document cannot be opened or converted.
+    """
+    try:
+        from docx import Document as DocxDocument  # type: ignore[import-untyped]
+        from docx.oxml.ns import qn  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise ApplicationPackageError("python-docx is not installed.") from exc
+    try:
+        from reportlab.lib import colors  # type: ignore[import-untyped]
+        from reportlab.lib.pagesizes import A4  # type: ignore[import-untyped]
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet  # type: ignore[import-untyped]
+        from reportlab.lib.units import cm  # type: ignore[import-untyped]
+        from reportlab.platypus import (  # type: ignore[import-untyped]
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
+    except ImportError as exc:
+        raise ApplicationPackageError("ReportLab is not installed.") from exc
+
+    try:
+        doc = DocxDocument(io.BytesIO(docx_bytes))
+    except Exception as exc:
+        raise ApplicationPackageError(
+            f"'{filename}' could not be opened as a Word document: {exc}"
+        ) from exc
+
+    try:
+        base_styles = getSampleStyleSheet()
+
+        # Build a mapping from DOCX heading level → ReportLab style name.
+        _heading_style_map = {
+            1: "Heading1",
+            2: "Heading2",
+            3: "Heading3",
+            4: "Heading4",
+        }
+
+        # Custom paragraph styles for bullet / numbered lists.
+        _bullet_style = ParagraphStyle(
+            "DocxBullet",
+            parent=base_styles["BodyText"],
+            leftIndent=18,
+            bulletIndent=0,
+            spaceAfter=4,
+        )
+        _numbered_style = ParagraphStyle(
+            "DocxNumbered",
+            parent=base_styles["BodyText"],
+            leftIndent=18,
+            bulletIndent=0,
+            spaceAfter=4,
+        )
+
+        def _runs_to_markup(paragraph: Any) -> str:
+            """Convert a DOCX paragraph's runs into an HTML-like markup string."""
+            parts: list[str] = []
+            for run in paragraph.runs:
+                text = _xml_escape(run.text or "")
+                if not text:
+                    continue
+                if run.bold:
+                    text = f"<b>{text}</b>"
+                if run.italic:
+                    text = f"<i>{text}</i>"
+                if run.underline:
+                    text = f"<u>{text}</u>"
+                parts.append(text)
+            return "".join(parts)
+
+        def _process_paragraph(para: Any) -> Any:
+            """Return a ReportLab flowable for a DOCX paragraph element."""
+            style_name = para.style.name if para.style else "Normal"
+            markup = _runs_to_markup(para)
+
+            # Detect heading level.
+            if style_name.startswith("Heading"):
+                parts = style_name.split()
+                try:
+                    level = int(parts[-1])
+                except (ValueError, IndexError):
+                    level = 1
+                rl_style_name = _heading_style_map.get(level, "Heading1")
+                rl_style = base_styles.get(rl_style_name, base_styles["Heading1"])
+                return Paragraph(markup or "&nbsp;", rl_style)
+
+            # Detect list paragraphs.
+            is_list = style_name.startswith("List") or (
+                para._element.find(qn("w:numPr")) is not None
+            )
+            if is_list:
+                # Try to detect ordered vs unordered via numFmt.
+                num_pr = para._element.find(qn("w:numPr"))
+                prefix = "• "
+                if num_pr is not None:
+                    ilvl_el = num_pr.find(qn("w:ilvl"))
+                    ilvl = int(ilvl_el.get(qn("w:val"), 0)) if ilvl_el is not None else 0
+                    # Indent bullet based on level.
+                    style = ParagraphStyle(
+                        f"DocxBulletL{ilvl}",
+                        parent=_bullet_style,
+                        leftIndent=18 + ilvl * 12,
+                    )
+                else:
+                    style = _bullet_style
+                if markup.strip():
+                    return Paragraph(f"{prefix}{markup}", style)
+                return Spacer(1, 6)
+
+            # Normal / body text.
+            rl_style = base_styles.get(style_name, base_styles["Normal"])
+            if markup.strip():
+                return Paragraph(markup, rl_style)
+            return Spacer(1, 6)
+
+        def _process_table(tbl_element: Any) -> Any:
+            """Return a ReportLab Table flowable for a DOCX table element."""
+            from docx.table import Table as DocxTable  # type: ignore[import-untyped]
+
+            table = DocxTable(tbl_element, doc)
+            data: list[list[Any]] = []
+            for row in table.rows:
+                row_data: list[Any] = []
+                for cell in row.cells:
+                    cell_text = "\n".join(p.text for p in cell.paragraphs if p.text.strip())
+                    row_data.append(
+                        Paragraph(_xml_escape(cell_text), base_styles["Normal"])
+                    )
+                data.append(row_data)
+
+            if not data:
+                return Spacer(1, 6)
+
+            col_count = max(len(r) for r in data)
+            page_width = A4[0] - 4 * cm  # subtract left + right margins
+            col_width = page_width / col_count if col_count else page_width
+
+            tbl = Table(data, colWidths=[col_width] * col_count)
+            tbl.setStyle(
+                TableStyle(
+                    [
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("FONTSIZE", (0, 0), (-1, -1), 9),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ]
+                )
+            )
+            return tbl
+
+        story: list[Any] = []
+        for block in doc.element.body:
+            tag = block.tag.split("}")[-1] if "}" in block.tag else block.tag
+            if tag == "p":
+                from docx.text.paragraph import Paragraph as DocxParagraph  # type: ignore[import-untyped]
+
+                para = DocxParagraph(block, doc)
+                story.append(_process_paragraph(para))
+            elif tag == "tbl":
+                story.append(_process_table(block))
+            # Ignore sectPr and other structural elements.
+
+        output = io.BytesIO()
+        pdf_doc = SimpleDocTemplate(
+            output,
+            pagesize=A4,
+            leftMargin=2 * cm,
+            rightMargin=2 * cm,
+            topMargin=2 * cm,
+            bottomMargin=2 * cm,
+        )
+        pdf_doc.build(story)
+        return output.getvalue()
+
+    except ApplicationPackageError:
+        raise
+    except Exception as exc:
+        raise ApplicationPackageError(
+            f"'{filename}' could not be converted: {exc}"
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
 # Document validation / conversion
 # ---------------------------------------------------------------------------
 
@@ -155,9 +365,17 @@ def _validate_and_convert_supporting_doc(filename: str, content_bytes: bytes) ->
             )
         return _image_bytes_to_pdf(filename, content_bytes)
 
+    elif ext == "docx":
+        # DOCX magic: PK zip header
+        if content_bytes[:4] != b"PK\x03\x04":
+            raise ApplicationPackageError(
+                f"'{filename}' does not appear to be a valid Word document."
+            )
+        return _docx_bytes_to_pdf(filename, content_bytes)
+
     else:
         raise ApplicationPackageError(
-            f"'{filename}' is not a supported file type (PDF, JPG, JPEG, PNG)."
+            f"'{filename}' is not a supported file type (PDF, DOCX, JPG, JPEG, PNG)."
         )
 
 
