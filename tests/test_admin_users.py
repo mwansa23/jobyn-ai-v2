@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from backend.core.config import get_settings
 from backend.database.base import Base
 from backend.database.session import async_session_maker, engine
 from backend.models.ingestion import ComplianceEvent
@@ -47,21 +46,6 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _bootstrap(client: TestClient, email: str) -> str:
-    settings = get_settings()
-    original = list(settings.ADMIN_EMAILS)
-    settings.ADMIN_EMAILS = [email]
-    try:
-        _register(client, email)
-        token = _login(client, email)
-        response = client.get(ADMINS, headers=_auth(token))
-        assert response.status_code == 200, response.text
-        assert response.json()["items"][0]["role"] == "admin"
-        return token
-    finally:
-        settings.ADMIN_EMAILS = original
-
-
 def test_admin_requires_authentication(client: TestClient) -> None:
     response = client.get(ADMINS)
     assert response.status_code == 401
@@ -75,8 +59,10 @@ def test_normal_user_cannot_access_admin_accounts(client: TestClient) -> None:
     assert response.status_code == 403
 
 
-def test_admin_can_access_admin_accounts(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-list-admin@example.com")
+def test_admin_can_access_admin_accounts(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-list-admin@example.com")
     response = client.get(ADMINS, headers=_auth(token))
     assert response.status_code == 200
     assert response.json()["items"][0]["role"] == "admin"
@@ -84,8 +70,10 @@ def test_admin_can_access_admin_accounts(client: TestClient) -> None:
     assert "password" not in response.text
 
 
-def test_admin_can_create_admin(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-create-owner@example.com")
+def test_admin_can_create_admin(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-create-owner@example.com")
     response = client.post(
         ADMINS,
         headers=_auth(token),
@@ -105,8 +93,10 @@ def test_admin_can_create_admin(client: TestClient) -> None:
     assert "password" not in body
 
 
-def test_duplicate_admin_email_rejected(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-duplicate-owner@example.com")
+def test_duplicate_admin_email_rejected(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-duplicate-owner@example.com")
     payload = {
         "email": "task7-duplicate-admin@example.com",
         "password": "created-secret1",
@@ -116,8 +106,10 @@ def test_duplicate_admin_email_rejected(client: TestClient) -> None:
     assert response.status_code == 409
 
 
-def test_invalid_email_rejected(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-invalid-email-owner@example.com")
+def test_invalid_email_rejected(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-invalid-email-owner@example.com")
     response = client.post(
         ADMINS,
         headers=_auth(token),
@@ -126,8 +118,10 @@ def test_invalid_email_rejected(client: TestClient) -> None:
     assert response.status_code == 422
 
 
-def test_weak_password_rejected(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-weak-password-owner@example.com")
+def test_weak_password_rejected(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-weak-password-owner@example.com")
     response = client.post(
         ADMINS,
         headers=_auth(token),
@@ -136,8 +130,10 @@ def test_weak_password_rejected(client: TestClient) -> None:
     assert response.status_code == 422
 
 
-def test_admin_can_update_admin(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-update-owner@example.com")
+def test_admin_can_update_admin(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-update-owner@example.com")
     created = client.post(
         ADMINS,
         headers=_auth(token),
@@ -157,8 +153,10 @@ def test_admin_can_update_admin(client: TestClient) -> None:
     assert response.json()["full_name"] == "After Update"
 
 
-def test_admin_can_deactivate_and_reactivate_admin(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-toggle-owner@example.com")
+def test_admin_can_deactivate_and_reactivate_admin(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-toggle-owner@example.com")
     created = client.post(
         ADMINS,
         headers=_auth(token),
@@ -186,8 +184,10 @@ def test_admin_can_deactivate_and_reactivate_admin(client: TestClient) -> None:
     assert reactivated.json()["is_active"] is True
 
 
-def test_admin_can_change_password(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-password-owner@example.com")
+def test_admin_can_change_password(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-password-owner@example.com")
     created = client.post(
         ADMINS,
         headers=_auth(token),
@@ -210,8 +210,10 @@ def test_admin_can_change_password(client: TestClient) -> None:
     assert client.get(ADMINS, headers=_auth(new_token)).status_code == 200
 
 
-def test_last_active_admin_cannot_be_deactivated(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-last-admin@example.com")
+def test_last_active_admin_cannot_be_deactivated(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-last-admin@example.com")
     me = client.get("/api/v1/auth/me", headers=_auth(token))
     target_id = me.json()["id"]
 
@@ -230,9 +232,11 @@ def test_last_active_admin_cannot_be_deactivated(client: TestClient) -> None:
     assert role_response.status_code == 409
 
 
-def test_inactive_admin_cannot_login(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-inactive-admin@example.com")
-    # Keep the bootstrap admin active while making a second admin inactive.
+def test_inactive_admin_cannot_login(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-inactive-admin@example.com")
+    # Keep the acting admin active while making a second admin inactive.
     created = client.post(
         ADMINS,
         headers=_auth(token),
@@ -258,8 +262,10 @@ def test_inactive_admin_cannot_login(client: TestClient) -> None:
     assert login.status_code == 401
 
 
-def test_admin_detail_is_not_available_for_normal_user(client: TestClient) -> None:
-    admin_token = _bootstrap(client, "task7-detail-owner@example.com")
+def test_admin_detail_is_not_available_for_normal_user(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    admin_token = create_persisted_admin_token("task7-detail-owner@example.com")
     created = client.post(
         ADMINS,
         headers=_auth(admin_token),
@@ -272,8 +278,10 @@ def test_admin_detail_is_not_available_for_normal_user(client: TestClient) -> No
     response = client.get(f"{ADMINS}/{target_id}", headers=_auth(normal_token))
     assert response.status_code == 403
 
-def test_admin_actions_are_audited(client: TestClient) -> None:
-    token = _bootstrap(client, "task7-audit-owner@example.com")
+def test_admin_actions_are_audited(
+    client: TestClient, create_persisted_admin_token
+) -> None:
+    token = create_persisted_admin_token("task7-audit-owner@example.com")
     response = client.post(
         ADMINS,
         headers=_auth(token),

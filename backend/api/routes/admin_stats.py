@@ -21,19 +21,12 @@ router = APIRouter(prefix="/admin", tags=["Admin Stats"])
 @router.get(
     "/me",
     response_model=UserRead,
-    summary="Return the current admin user, bootstrapping if needed",
+    summary="Return the current administrator",
 )
 async def get_admin_me(
     current_admin: User = Depends(require_admin),
 ) -> UserRead:
-    """Return the current user's profile after admin role verification.
-
-    This endpoint is intentionally protected by require_admin so that
-    ADMIN_EMAILS bootstrap fires on first access. The React frontend
-    calls this instead of GET /api/v1/auth/me when checking admin access,
-    which triggers bootstrap_admin() for users whose email is in ADMIN_EMAILS
-    but whose DB role hasn't been updated yet.
-    """
+    """Return the current user's profile after database role verification."""
     return UserRead.model_validate(current_admin)
 
 

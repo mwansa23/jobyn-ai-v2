@@ -19,7 +19,6 @@ from backend.core.config import get_settings
 from backend.database.session import async_session_maker
 from backend.models.user import User
 from backend.repositories.user import UserRepository
-from backend.services.admin_accounts import AdminAccountService
 from backend.services.auth import AuthService
 
 
@@ -120,26 +119,16 @@ async def get_current_user(
 
 async def require_admin(
     current_user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
 ) -> User:
-    """Require an active administrator, preserving ADMIN_EMAILS as bootstrap."""
+    """Require an active user with a persisted administrator role."""
     if not current_user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Administrator account is inactive.",
         )
-
-    if current_user.role == "admin":
-        return current_user
-
-    allowed = {email.lower() for email in get_settings().ADMIN_EMAILS}
-    if current_user.email.lower() in allowed:
-        return await AdminAccountService().bootstrap_admin(
-            session,
-            user=current_user,
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access required.",
         )
-
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Administrator access required.",
-    )
+    return current_user

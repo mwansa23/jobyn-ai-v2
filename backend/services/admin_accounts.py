@@ -228,23 +228,4 @@ class AdminAccountService:
         await session.refresh(target)
         return target
 
-    async def bootstrap_admin(
-        self,
-        session: AsyncSession,
-        *,
-        user: User,
-    ) -> User:
-        user.role = ADMIN_ROLE
-        _audit(
-            session,
-            action="ADMIN_CREATED",
-            actor=user,
-            target=user,
-            details={"bootstrap": True},
-        )
-        await session.commit()
-        await session.refresh(user)
-        return user
-
-
 __all__ = ["ADMIN_ROLE", "USER_ROLE", "AdminAccountService"]

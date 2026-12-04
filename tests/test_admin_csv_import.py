@@ -8,7 +8,6 @@ import io
 import uuid
 
 import pytest
-from backend.core.config import settings
 from backend.database.session import async_session_factory
 from backend.ingestion.dedup import make_canonical_key
 from backend.models.enums import JobSource, PermissionStatus, SourceType
@@ -72,9 +71,8 @@ def job_row(external_id="csv-001", external_url="https://example.com/jobs/csv-00
 
 
 @pytest.fixture
-def admin_token(client, monkeypatch):
-    monkeypatch.setattr(settings, "ADMIN_EMAILS", ["admin-csv@example.com"])
-    return register_and_login(client, "admin-csv@example.com")
+def admin_token(create_persisted_admin_token):
+    return create_persisted_admin_token("admin-csv@example.com")
 
 
 def test_admin_endpoints_require_authentication(client):
@@ -86,7 +84,7 @@ def test_admin_endpoints_require_authentication(client):
 
 
 def test_normal_user_is_rejected(client, monkeypatch):
-    monkeypatch.setattr(settings, "ADMIN_EMAILS", ["other@example.com"])
+    monkeypatch.setenv("ADMIN_EMAILS", "other@example.com")
     token = register_and_login(client, "normal-csv@example.com")
     body = csv_bytes([job_row()])
     assert client.post(

@@ -262,7 +262,8 @@ Implemented end-to-end through the architecture (model → repository → servic
 - Supabase-only accounts have no password hash and cannot use legacy password
   login. Legacy Jobyn login remains available during the transition, and both
   token types resolve to the same Jobyn user record. Roles are read only from
-  the backend database or trusted `ADMIN_EMAILS` configuration.
+  the backend database; administrator access requires an active user whose
+  persisted role is `admin`.
 - Supabase session refresh and logout remain frontend responsibilities. Apply
   the additive Alembic migration before deploying code that uses the new
   mapping field. Its downgrade is blocked while any Supabase mappings exist;
@@ -335,7 +336,10 @@ migration (`alembic/versions/`). Follow the same steps for each new feature:
 
 ## Admin CSV job import
 
-The built-in admin page is available at `/admin`. The page has a login form, but all CSV actions are protected server-side by the `ADMIN_EMAILS` environment allowlist. Set `ADMIN_EMAILS` to a comma-separated list of administrator email addresses; an empty value grants no administrator access.
+The built-in admin page is available at `/admin`. CSV actions are protected
+server-side by requiring an active database user whose persisted role is
+`admin`. Administrator roles must be provisioned explicitly; email allowlists
+do not grant administrator access.
 
 The importer uses the existing `Job` model and ingestion deduplication path. It accepts UTF-8 CSV files up to 5 MiB and 1,000 rows. Preview happens before import; invalid rows are reported and are never inserted. Re-importing the same source/external ID or application URL is reported as a duplicate rather than silently overwriting an existing job. Imported provenance uses `source_name=admin_csv` and the existing ingestion-source/audit records.
 

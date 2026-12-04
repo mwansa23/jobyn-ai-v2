@@ -30,9 +30,11 @@ import asyncio  # noqa: E402
 
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 from backend.database.base import Base  # noqa: E402
 from backend.database.session import async_session_factory, engine  # noqa: E402
 from backend.main import create_app  # noqa: E402
+from backend.models.user import User  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
@@ -53,6 +55,38 @@ def client() -> TestClient:
     _create_schema()
     with TestClient(create_app()) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def create_persisted_admin_token(client: TestClient):
+    """Create an authenticated test user and explicitly seed its database role."""
+
+    def create(email: str, *, is_active: bool = True) -> str:
+        password = "persisted-admin-test1"
+        registration = client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": password, "full_name": "Test Admin"},
+        )
+        assert registration.status_code in {201, 409}, registration.text
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": email, "password": password},
+        )
+        assert login.status_code == 200, login.text
+        token = login.json()["access_token"]
+
+        async def seed_role() -> None:
+            async with async_session_factory() as session:
+                result = await session.execute(select(User).where(User.email == email))
+                user = result.scalar_one()
+                user.role = "admin"
+                user.is_active = is_active
+                await session.commit()
+
+        asyncio.run(seed_role())
+        return token
+
+    return create
 
 
 @pytest_asyncio.fixture

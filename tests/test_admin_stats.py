@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-from backend.core.config import settings
-
 STATS_URL = "/api/v1/admin/stats"
 REGISTER = "/api/v1/auth/register"
 LOGIN = "/api/v1/auth/login"
@@ -30,16 +27,15 @@ def test_stats_requires_admin_unauthenticated(client):
 
 def test_stats_requires_admin_non_admin(client, monkeypatch):
     """Authenticated non-admin request must return 403."""
-    monkeypatch.setattr(settings, "ADMIN_EMAILS", ["other@example.com"])
+    monkeypatch.setenv("ADMIN_EMAILS", "other@example.com")
     token = register_and_login(client, "stats-user@example.com")
     r = client.get(STATS_URL, headers=auth_header(token))
     assert r.status_code == 403
 
 
-def test_stats_returns_correct_shape(client, monkeypatch):
+def test_stats_returns_correct_shape(client, create_persisted_admin_token):
     """Admin request returns all required fields as non-negative integers."""
-    monkeypatch.setattr(settings, "ADMIN_EMAILS", ["stats-admin@example.com"])
-    token = register_and_login(client, "stats-admin@example.com")
+    token = create_persisted_admin_token("stats-admin@example.com")
     r = client.get(STATS_URL, headers=auth_header(token))
     assert r.status_code == 200
     data = r.json()
@@ -60,20 +56,18 @@ def test_stats_returns_correct_shape(client, monkeypatch):
         assert data[field] >= 0, f"Field {field} is negative: {data[field]}"
 
 
-def test_stats_counts_users(client, monkeypatch):
+def test_stats_counts_users(client, create_persisted_admin_token):
     """total_users is at least 1 after creating a user."""
-    monkeypatch.setattr(settings, "ADMIN_EMAILS", ["stats-admin2@example.com"])
-    token = register_and_login(client, "stats-admin2@example.com")
+    token = create_persisted_admin_token("stats-admin2@example.com")
     r = client.get(STATS_URL, headers=auth_header(token))
     assert r.status_code == 200
     data = r.json()
     assert data["total_users"] >= 1
 
 
-def test_stats_counts_jobs(client, monkeypatch):
+def test_stats_counts_jobs(client, create_persisted_admin_token):
     """total_jobs is a non-negative integer."""
-    monkeypatch.setattr(settings, "ADMIN_EMAILS", ["stats-admin3@example.com"])
-    token = register_and_login(client, "stats-admin3@example.com")
+    token = create_persisted_admin_token("stats-admin3@example.com")
     r = client.get(STATS_URL, headers=auth_header(token))
     assert r.status_code == 200
     data = r.json()
