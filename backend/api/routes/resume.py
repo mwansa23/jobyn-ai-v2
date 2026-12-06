@@ -8,6 +8,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 
 from backend.api.deps import get_current_user, get_session
+from backend.api.upload_limits import read_upload_limited
 from backend.models.resume import Resume, UploadedResume
 from backend.models.user import User
 from backend.repositories.resume import ResumeRepository, UploadedResumeRepository
@@ -46,7 +47,7 @@ async def upload_resume(
     """
     content_type = file.content_type or ""
     filename = file.filename or "resume"
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
 
     try:
         upload = await service.upload_and_parse(

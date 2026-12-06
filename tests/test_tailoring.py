@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import uuid
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -233,6 +234,30 @@ class TestValidationAndErrors:
             files={"file": ("empty.pdf", b"", PDF_CT)},
         )
         assert r.status_code == 422
+
+    @pytest.mark.parametrize(
+        ("url", "filename"),
+        [
+            (CV_UPLOAD_URL, "large-cv.pdf"),
+            (JD_UPLOAD_URL, "large-jd.pdf"),
+        ],
+    )
+    def test_oversized_upload_rejected_before_processing(
+        self, client: TestClient, url: str, filename: str
+    ) -> None:
+        token = _register_and_login(client)
+        oversized = b"x" * (10 * 1024 * 1024 + 1)
+        with patch(
+            "backend.services.tailoring_service.TailoringService.upload_document",
+            new=AsyncMock(),
+        ) as process_upload:
+            response = client.post(
+                url,
+                headers=_auth_header(token),
+                files={"file": (filename, oversized, PDF_CT)},
+            )
+        assert response.status_code == 413
+        process_upload.assert_not_awaited()
 
 
 class TestAuthenticationAndOwnership:

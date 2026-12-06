@@ -203,12 +203,17 @@ def test_invalid_file_type_rejected(auth_client):
     assert response.status_code == 422
 
 
-def test_oversized_file_rejected(auth_client):
-    """A file exceeding 10 MB returns 422 without touching the database."""
+def test_oversized_file_rejected_before_processing(auth_client):
+    """A file exceeding 10 MiB returns 413 before resume processing."""
     client, token, _ = auth_client
     big = b"x" * (10 * 1024 * 1024 + 1)
-    response = _upload(client, token, big, _PDF_MIME, "big.pdf")
-    assert response.status_code == 422
+    with patch(
+        "backend.services.resume_service.ResumeService.upload_and_parse",
+        new=AsyncMock(),
+    ) as process_upload:
+        response = _upload(client, token, big, _PDF_MIME, "big.pdf")
+    assert response.status_code == 413
+    process_upload.assert_not_awaited()
 
 
 def test_upload_requires_authentication(client: TestClient):

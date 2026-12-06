@@ -27,6 +27,7 @@ from fastapi import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.deps import get_current_user, get_session
+from backend.api.upload_limits import read_upload_limited
 from backend.models.enums import DocumentType
 from backend.models.tailoring import TailoringDocument
 from backend.models.user import User
@@ -208,7 +209,7 @@ async def upload_cv(
     """
     content_type = file.content_type or ""
     filename = _safe_filename(file.filename or "cv")
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
 
     try:
         doc = await service.upload_document(
@@ -245,7 +246,7 @@ async def upload_job_description(
     """
     content_type = file.content_type or ""
     filename = _safe_filename(file.filename or "job-description")
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
 
     try:
         doc = await service.upload_document(
