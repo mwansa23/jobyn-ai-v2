@@ -84,10 +84,15 @@ const tokenKey="jobyn.admin.access_token";
 const $=id=>document.getElementById(id);
 function token(){return sessionStorage.getItem(tokenKey)}
 function headers(extra={}){return Object.assign({"Authorization":"Bearer "+token()},extra)}
+let csvPreviewToken=null;
+let previewedFile=null;
+const previewPath="/api/v1/admin/jobs/import/preview";
+const importPath="/api/v1/admin/jobs/import";
+function clearCsvPreview(){csvPreviewToken=null;previewedFile=null}
 async function api(path,options={}) {
   const r=await fetch(path,Object.assign({},options,{headers:Object.assign(headers(),options.headers||{})}));
   const data=await r.json().catch(()=>null);
-  if(!r.ok) throw new Error((data&&data.detail)||("Request failed ("+r.status+")."));
+  if(!r.ok){const error=new Error((data&&data.detail)||("Request failed ("+r.status+")."));error.status=r.status;throw error}
   return {response:r,data};
 }
 async function login(){
@@ -178,10 +183,42 @@ async function changePassword(admin){
 }
 function logout(){sessionStorage.removeItem(tokenKey);location.reload()}
 function file(){return $("csv").files[0]}
+$("csv").addEventListener("change",()=>{
+  clearCsvPreview();
+  $("result").textContent=file()?"CSV changed. Validate and preview it before importing.":"Choose a CSV file to begin.";
+});
 async function send(path){
-  const f=file();if(!f){$("result").textContent="Choose a CSV file first.";return}
-  const form=new FormData();form.append("file",f);
-  try{const data=(await api(path,{method:"POST",body:form})).data;$("result").textContent=JSON.stringify(data,null,2);await refreshHistory()}catch(err){$("result").textContent=err.message}
+  const isPreview=path===previewPath;
+  const isImport=path===importPath;
+  if(isPreview)clearCsvPreview();
+  const f=file();
+  if(!f){$("result").textContent="Choose a CSV file first.";return}
+  if(isImport){
+    if(!csvPreviewToken||!previewedFile){$("result").textContent="Preview this CSV successfully before importing.";return}
+    if(f!==previewedFile){clearCsvPreview();$("result").textContent="The selected CSV changed. Preview it again before importing.";return}
+  }
+  const uploadFile=isImport?previewedFile:f;
+  const form=new FormData();form.append("file",uploadFile);
+  if(isImport)form.append("preview_token",csvPreviewToken);
+  try{
+    const data=(await api(path,{method:"POST",body:form})).data;
+    if(isPreview){
+      if(file()!==uploadFile){clearCsvPreview();$("result").textContent="The selected CSV changed while previewing. Preview the current file again.";return}
+      if(!data||typeof data.preview_token!=="string"||!data.preview_token.trim()){clearCsvPreview();$("result").textContent="The preview did not return a confirmation token. Preview the CSV again.";return}
+      csvPreviewToken=data.preview_token;
+      previewedFile=uploadFile;
+    }
+    if(isImport)clearCsvPreview();
+    const displayData=isPreview?Object.assign({},data):data;
+    if(isPreview)delete displayData.preview_token;
+    $("result").textContent=JSON.stringify(displayData,null,2);
+    await refreshHistory();
+  }catch(err){
+    if(isPreview||isImport)clearCsvPreview();
+    if(isImport&&err.status===409)$("result").textContent="This preview is expired, invalid, already used, or no longer matches the selected CSV. Validate and preview the file again.";
+    else if(isImport&&err.status===428)$("result").textContent="Preview the selected CSV before importing it.";
+    else $("result").textContent=err.message;
+  }
 }
 async function downloadTemplate(){
   try{
@@ -190,8 +227,8 @@ async function downloadTemplate(){
     const blob=await r.blob();const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="jobyn-job-import-template.csv";a.click();URL.revokeObjectURL(a.href);
   }catch(err){$("result").textContent=err.message}
 }
-async function preview(){await send("/api/v1/admin/jobs/import/preview")}
-async function importJobs(){await send("/api/v1/admin/jobs/import")}
+async function preview(){await send(previewPath)}
+async function importJobs(){await send(importPath)}
 async function refreshHistory(){
   try{$("history").textContent=JSON.stringify((await api("/api/v1/admin/jobs/import/history")).data,null,2)}catch(err){$("history").textContent=err.message}
 }

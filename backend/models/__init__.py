@@ -20,6 +20,7 @@ README to avoid mapper errors:
   target
 """
 
+from backend.models.admin_csv_preview import AdminCsvPreviewToken
 from backend.models.career import CareerInsight
 from backend.models.enums import (
     ApplicationStatus,
@@ -65,6 +66,7 @@ from backend.models.user_profile import (
 )
 
 __all__ = [
+    "AdminCsvPreviewToken",
     "Application",
     "ApplicationStatus",
     "CareerInsight",

@@ -77,6 +77,10 @@ _ALIASES = {
     "posted_at": "date_posted",
 }
 
+_CANONICAL_SUPPORTED_COLUMNS = frozenset(
+    _ALIASES.get(column, column) for column in SUPPORTED_COLUMNS
+)
+
 _REQUIRED_COLUMNS = {"title", "company", "external_url"}
 
 
@@ -86,6 +90,7 @@ class ParsedCSV:
     rows: list[NormalizedJob]
     errors: list[CSVRowError]
     total_rows: int
+    column_mapping: dict[str, str]
 
 
 class CSVImportError(ValueError):
@@ -107,7 +112,12 @@ class CSVImportService:
             raise CSVImportError("CSV file is empty.")
         return data
 
-    def parse(self, data: bytes, filename: str) -> ParsedCSV:
+    def parse(
+        self,
+        data: bytes,
+        filename: str,
+        column_mapping: str | None = None,
+    ) -> ParsedCSV:
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
@@ -119,8 +129,10 @@ class CSVImportService:
             if not raw_headers:
                 raise CSVImportError("CSV must contain a header row.")
 
+            mapping = _parse_column_mapping(column_mapping)
+            mapped_columns = _validate_column_mapping(raw_headers, mapping)
             headers = {
-                _canonical_column(header)
+                mapped_columns.get(str(header), _normalize_header(str(header)))
                 for header in raw_headers
                 if header is not None and str(header).strip()
             }
@@ -139,7 +151,7 @@ class CSVImportService:
                 if total_rows > MAX_ROWS:
                     raise CSVImportError(f"CSV exceeds the {MAX_ROWS}-row limit.")
 
-                normalized_row = _normalize_row(raw_row)
+                normalized_row = _normalize_row(raw_row, mapped_columns)
                 if not any(value.strip() for value in normalized_row.values()):
                     errors.append(CSVRowError(row=row_number, errors=["Blank row."]))
                     continue
@@ -154,6 +166,7 @@ class CSVImportService:
                 rows=parsed,
                 errors=errors,
                 total_rows=total_rows,
+                column_mapping=mapped_columns,
             )
         except csv.Error as exc:
             raise CSVImportError(f"Malformed CSV: {exc}") from exc
@@ -419,12 +432,101 @@ def _canonical_column(value: str) -> str:
     return value.strip().lower().replace(" ", "_").replace("-", "_")
 
 
-def _normalize_row(raw_row: dict[str | None, Any]) -> dict[str, str]:
+def _parse_column_mapping(value: str | None) -> dict[str, str]:
+    if value is None or not value.strip():
+        return {}
+
+    try:
+        mapping = json.loads(value, object_pairs_hook=_unique_json_object)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise CSVImportError(
+            "column_mapping must be a valid JSON object without duplicate keys."
+        ) from exc
+
+    if not isinstance(mapping, dict):
+        raise CSVImportError("column_mapping must be a JSON object.")
+
+    validated: dict[str, str] = {}
+    for header, target in mapping.items():
+        if not header.strip() or not isinstance(target, str) or not target.strip():
+            raise CSVImportError(
+                "column_mapping keys and values must be non-empty strings."
+            )
+        canonical_target = _canonical_column(target)
+        if canonical_target not in SUPPORTED_COLUMNS:
+            raise CSVImportError(
+                f"Unsupported column_mapping target: {target!r}."
+            )
+        validated[header] = _ALIASES.get(canonical_target, canonical_target)
+
+    return validated
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON object key: {key}")
+        result[key] = value
+    return result
+
+
+def _validate_column_mapping(
+    headers: list[str] | None,
+    mapping: dict[str, str],
+) -> dict[str, str]:
+    if not mapping:
+        return {}
+
+    available_headers = [header for header in (headers or []) if header.strip()]
+    available_header_set = set(available_headers)
+    unknown_headers = [header for header in mapping if header not in available_header_set]
+    if unknown_headers:
+        raise CSVImportError(
+            "column_mapping contains unknown CSV header(s): "
+            + ", ".join(repr(header) for header in unknown_headers)
+            + "."
+        )
+
+    for header, target in mapping.items():
+        automatic_target = _normalize_header(header)
+        if (
+            automatic_target in _CANONICAL_SUPPORTED_COLUMNS
+            and automatic_target != target
+        ):
+            raise CSVImportError(
+                f"column_mapping for {header!r} conflicts with its recognized field "
+                f"{automatic_target!r}."
+            )
+
+    seen_targets: dict[str, str] = {}
+    for header in available_headers:
+        target = mapping.get(header, _normalize_header(header))
+        if target not in _CANONICAL_SUPPORTED_COLUMNS:
+            continue
+        if target in seen_targets:
+            raise CSVImportError(
+                f"Multiple CSV headers map to the field {target!r}."
+            )
+        seen_targets[target] = header
+
+    return mapping
+
+
+def _normalize_header(value: str) -> str:
+    canonical = _canonical_column(value)
+    return _ALIASES.get(canonical, canonical)
+
+
+def _normalize_row(
+    raw_row: dict[str | None, Any],
+    mapped_columns: dict[str, str] | None = None,
+) -> dict[str, str]:
     normalized: dict[str, str] = {}
     for key, value in raw_row.items():
         if key is None:
             continue
-        canonical = _ALIASES.get(_canonical_column(str(key)), _canonical_column(str(key)))
+        canonical = (mapped_columns or {}).get(str(key), _normalize_header(str(key)))
         normalized[canonical] = "" if value is None else str(value).strip()
     return normalized
 

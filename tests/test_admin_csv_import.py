@@ -4,15 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import io
+import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from backend.database.session import async_session_factory
 from backend.ingestion.dedup import make_canonical_key
 from backend.models.enums import JobSource, PermissionStatus, SourceType
 from backend.models.ingestion import IngestionSource, JobIngestionSource
+from backend.models.admin_csv_preview import AdminCsvPreviewToken
 from backend.models.job import Job
+from backend.models.user import User
+from backend.services import admin_csv_preview_tokens
 
 REGISTER = "/api/v1/auth/register"
 LOGIN = "/api/v1/auth/login"
@@ -48,6 +58,65 @@ def csv_bytes(rows, headers=None) -> bytes:
     writer.writeheader()
     writer.writerows(rows)
     return output.getvalue().encode("utf-8")
+
+
+def post_preview(client, body, filename, headers, column_mapping=None):
+    form = {}
+    if column_mapping is not None:
+        form["column_mapping"] = json.dumps(column_mapping)
+    return client.post(
+        PREVIEW,
+        data=form,
+        files={"file": (filename, body, "text/csv")},
+        headers=headers,
+    )
+
+
+def post_import(
+    client,
+    body,
+    filename,
+    headers,
+    preview_token=None,
+    column_mapping=None,
+):
+    form = {}
+    if column_mapping is not None:
+        form["column_mapping"] = json.dumps(column_mapping)
+    if preview_token is not None:
+        form["preview_token"] = preview_token
+    return client.post(
+        IMPORT,
+        data=form,
+        files={"file": (filename, body, "text/csv")},
+        headers=headers,
+    )
+
+
+def import_with_preview(client, body, filename, headers, column_mapping=None):
+    preview = post_preview(
+        client, body, filename, headers, column_mapping=column_mapping
+    )
+    assert preview.status_code == 200, preview.text
+    return post_import(
+        client,
+        body,
+        filename,
+        headers,
+        preview_token=preview.json()["preview_token"],
+        column_mapping=column_mapping,
+    )
+
+
+def job_exists(external_url):
+    async def lookup():
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(Job.id).where(Job.external_url == external_url)
+            )
+            return result.scalar_one_or_none() is not None
+
+    return asyncio.run(lookup())
 
 
 def job_row(external_id="csv-001", external_url="https://example.com/jobs/csv-001"):
@@ -106,7 +175,10 @@ def test_admin_preview_and_import(client, admin_token):
     assert preview.json()["ready_to_import"] == 1
 
     imported = client.post(
-        IMPORT, files={"file": ("vacancies.csv", body, "text/csv")}, headers=headers
+        IMPORT,
+        data={"preview_token": preview.json()["preview_token"]},
+        files={"file": ("vacancies.csv", body, "text/csv")},
+        headers=headers,
     )
     assert imported.status_code == 200
     assert imported.json()["rows_imported"] == 1
@@ -121,12 +193,541 @@ def test_admin_preview_and_import(client, admin_token):
     assert "<script>" not in (job["description"] or "")
 
 
+def test_column_mapping_is_applied_to_preview_and_import(client, admin_token):
+    headers = ["Position", "Employer", "Apply Link", "City"]
+    external_url = f"https://example.com/jobs/mapped-column-{uuid.uuid4().hex}"
+    row = {
+        "Position": "Mapped Data Engineer",
+        "Employer": "Mapped Company",
+        "Apply Link": external_url,
+        "City": "Lusaka",
+    }
+    mapping = {
+        "Position": "title",
+        "Employer": "company_name",
+        "Apply Link": "external_url",
+        "City": "location",
+    }
+    body = csv_bytes([row], headers)
+    form = {"column_mapping": json.dumps(mapping)}
+    files = {"file": ("mapped.csv", body, "text/csv")}
+    headers_auth = auth_header(admin_token)
+
+    preview = client.post(PREVIEW, data=form, files=files, headers=headers_auth)
+    assert preview.status_code == 200
+    assert preview.json()["valid_rows"] == 1
+    assert preview.json()["ready_to_import"] == 1
+
+    form["preview_token"] = preview.json()["preview_token"]
+    imported = client.post(IMPORT, data=form, files=files, headers=headers_auth)
+    assert imported.status_code == 200
+    assert imported.json()["rows_imported"] == 1
+
+    async def get_imported_job():
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(Job).where(Job.external_url == external_url)
+            )
+            return result.scalar_one()
+
+    job = asyncio.run(get_imported_job())
+    assert job.title == row["Position"]
+    assert job.company_name == row["Employer"]
+    assert job.location == row["City"]
+
+
+@pytest.mark.parametrize(
+    ("csv_headers", "mapping", "message"),
+    [
+        (["Position", "Employer", "Link"], {"Missing": "title"}, "unknown CSV header"),
+        (["Position", "Employer", "Link"], {"Position": "salary_min"}, "Unsupported"),
+        (
+            ["Position", "Role", "Employer", "Link"],
+            {"Position": "title", "Role": "title"},
+            "Multiple CSV headers",
+        ),
+        (
+            ["title", "company", "external_url"],
+            {"title": "company"},
+            "conflicts with its recognized field",
+        ),
+    ],
+)
+def test_invalid_column_mapping_is_rejected(
+    client, admin_token, csv_headers, mapping, message
+):
+    row = {header: "value" for header in csv_headers}
+    response = client.post(
+        PREVIEW,
+        data={"column_mapping": json.dumps(mapping)},
+        files={"file": ("mapped.csv", csv_bytes([row], csv_headers), "text/csv")},
+        headers=auth_header(admin_token),
+    )
+
+    assert response.status_code == 400
+    assert message in response.json()["detail"]
+
+
+def test_column_mapping_duplicate_json_keys_are_rejected(client, admin_token):
+    headers = ["Position", "Employer", "Link"]
+    response = client.post(
+        PREVIEW,
+        data={"column_mapping": '{"Position":"title","Position":"company"}'},
+        files={"file": ("mapped.csv", csv_bytes([{}], headers), "text/csv")},
+        headers=auth_header(admin_token),
+    )
+
+    assert response.status_code == 400
+    assert "duplicate keys" in response.json()["detail"]
+
+
+def test_preview_issues_persisted_token_bound_to_admin_csv_and_mapping(
+    client, admin_token
+):
+    headers = ["Position", "Employer", "Link"]
+    external_url = f"https://example.com/jobs/token-binding-{uuid.uuid4().hex}"
+    row = {
+        "Position": "Token-bound Engineer",
+        "Employer": "Token-bound Company",
+        "Link": external_url,
+    }
+    mapping = {
+        "Position": "title",
+        "Employer": "company_name",
+        "Link": "external_url",
+    }
+    body = csv_bytes([row], headers)
+    response = post_preview(
+        client,
+        body,
+        "token-bound.csv",
+        auth_header(admin_token),
+        column_mapping=mapping,
+    )
+
+    assert response.status_code == 200
+    preview = response.json()
+    token = preview["preview_token"]
+    assert token
+    assert datetime.fromisoformat(
+        preview["preview_token_expires_at"]
+    ).utcoffset() == timedelta(0)
+
+    async def get_record_and_admin():
+        async with async_session_factory() as session:
+            record_result = await session.execute(
+                select(AdminCsvPreviewToken).where(
+                    AdminCsvPreviewToken.token_digest
+                    == hashlib.sha256(token.encode("ascii")).hexdigest()
+                )
+            )
+            admin_result = await session.execute(
+                select(User).where(User.email == "admin-csv@example.com")
+            )
+            return record_result.scalar_one(), admin_result.scalar_one()
+
+    record, admin = asyncio.run(get_record_and_admin())
+    assert record.token_digest != token
+    assert record.administrator_user_id == admin.id
+    assert record.csv_sha256 == hashlib.sha256(body).hexdigest()
+    assert record.canonical_mapping == (
+        '{"Employer":"company","Link":"external_url","Position":"title"}'
+    )
+    assert record.expires_at - record.created_at == timedelta(minutes=15)
+    assert record.consumed_at is None
+
+
+def test_preview_token_issuance_uses_database_clock(client, admin_token, monkeypatch):
+    database_now = datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)
+
+    async def fixed_database_now(session):
+        return database_now
+
+    monkeypatch.setattr(admin_csv_preview_tokens, "_database_now", fixed_database_now)
+    external_url = f"https://example.com/jobs/db-clock-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("db-clock", external_url)])
+    response = post_preview(
+        client,
+        body,
+        "db-clock.csv",
+        auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    preview = response.json()
+    assert datetime.fromisoformat(preview["preview_token_expires_at"]) == (
+        database_now + admin_csv_preview_tokens.PREVIEW_TOKEN_TTL
+    )
+
+    async def get_record():
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(AdminCsvPreviewToken).where(
+                    AdminCsvPreviewToken.token_digest
+                    == hashlib.sha256(
+                        preview["preview_token"].encode("ascii")
+                    ).hexdigest()
+                )
+            )
+            return result.scalar_one()
+
+    record = asyncio.run(get_record())
+    record_created_at = (
+        record.created_at.replace(tzinfo=UTC)
+        if record.created_at.tzinfo is None
+        else record.created_at.astimezone(UTC)
+    )
+    record_expires_at = (
+        record.expires_at.replace(tzinfo=UTC)
+        if record.expires_at.tzinfo is None
+        else record.expires_at.astimezone(UTC)
+    )
+    assert record_created_at == database_now
+    assert record_expires_at == database_now + admin_csv_preview_tokens.PREVIEW_TOKEN_TTL
+
+
+def test_sqlite_database_clock_returns_utc_aware_timestamp():
+    async def read_database_clock():
+        async with async_session_factory() as session:
+            return await admin_csv_preview_tokens._database_now(session)
+
+    now = asyncio.run(read_database_clock())
+
+    assert now.tzinfo is not None
+    assert now.utcoffset() == timedelta(0)
+
+
+def test_postgresql_token_consumption_uses_statement_time_clock():
+    token = "postgres-clock-test-token"
+    administrator_user_id = uuid.uuid4()
+    csv_sha256 = "a" * 64
+    column_mapping = {"Title": "title"}
+    preview = SimpleNamespace(
+        csv_sha256=csv_sha256,
+        canonical_mapping=admin_csv_preview_tokens.canonicalize_mapping(
+            column_mapping
+        ),
+    )
+    statements = []
+
+    class FakeResult:
+        def __init__(self, value):
+            self.value = value
+
+        def scalar_one_or_none(self):
+            return self.value
+
+    class FakeSession:
+        def get_bind(self):
+            return SimpleNamespace(dialect=postgresql.dialect())
+
+        async def execute(self, statement):
+            statements.append(statement)
+            value = preview if len(statements) == 1 else uuid.uuid4()
+            return FakeResult(value)
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    asyncio.run(
+        admin_csv_preview_tokens.consume_preview_token(
+            FakeSession(),
+            token=token,
+            administrator_user_id=administrator_user_id,
+            csv_sha256=csv_sha256,
+            column_mapping=column_mapping,
+        )
+    )
+
+    compiled = [
+        str(statement.compile(dialect=postgresql.dialect()))
+        for statement in statements
+    ]
+    assert len(compiled) == 2
+    assert all("clock_timestamp()" in statement for statement in compiled)
+    assert all("now()" not in statement for statement in compiled)
+    assert "expires_at > clock_timestamp()" in compiled[0]
+    assert "expires_at > clock_timestamp()" in compiled[1]
+    assert "consumed_at IS NULL" in compiled[1]
+
+
+def test_import_without_preview_token_is_rejected(client, admin_token):
+    external_url = f"https://example.com/jobs/no-preview-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("no-preview", external_url)])
+    headers = auth_header(admin_token)
+    missing = post_import(
+        client,
+        body,
+        "no-preview.csv",
+        headers,
+    )
+    assert missing.status_code == 428
+
+    invalid = post_import(
+        client,
+        body,
+        "no-preview.csv",
+        headers,
+        preview_token="unknown-preview-\u2603",
+    )
+    assert invalid.status_code == 409
+    assert not job_exists(external_url)
+
+
+def test_preview_token_accepts_matching_import_and_rejects_reuse(client, admin_token):
+    external_url = f"https://example.com/jobs/token-reuse-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("token-reuse", external_url)])
+    headers = auth_header(admin_token)
+    preview = post_preview(client, body, "reuse.csv", headers)
+    assert preview.status_code == 200
+    token = preview.json()["preview_token"]
+
+    imported = post_import(client, body, "reuse.csv", headers, preview_token=token)
+    assert imported.status_code == 200
+    assert imported.json()["rows_imported"] == 1
+
+    reused = post_import(client, body, "reuse.csv", headers, preview_token=token)
+    assert reused.status_code == 409
+
+
+def test_preview_token_rejects_unknown_file_without_consuming_token(client, admin_token):
+    headers = auth_header(admin_token)
+    original_url = f"https://example.com/jobs/original-{uuid.uuid4().hex}"
+    changed_url = f"https://example.com/jobs/changed-{uuid.uuid4().hex}"
+    original_body = csv_bytes([job_row("original", original_url)])
+    changed_body = csv_bytes([job_row("changed", changed_url)])
+    preview = post_preview(client, original_body, "file.csv", headers)
+    token = preview.json()["preview_token"]
+
+    mismatch = post_import(
+        client,
+        changed_body,
+        "file.csv",
+        headers,
+        preview_token=token,
+    )
+    assert mismatch.status_code == 409
+
+    retry = post_import(
+        client,
+        original_body,
+        "file.csv",
+        headers,
+        preview_token=token,
+    )
+    assert retry.status_code == 200
+    assert retry.json()["rows_imported"] == 1
+
+    assert not job_exists(changed_url)
+
+
+def test_preview_token_rejects_changed_mapping_without_consuming_token(
+    client, admin_token
+):
+    headers = auth_header(admin_token)
+    external_url = f"https://example.com/jobs/mapping-token-{uuid.uuid4().hex}"
+    csv_headers = ["Position", "Employer", "Link", "City"]
+    body = csv_bytes(
+        [{
+            "Position": "Mapping-bound Engineer",
+            "Employer": "Mapping-bound Company",
+            "Link": external_url,
+            "City": "Lusaka",
+        }],
+        csv_headers,
+    )
+    mapping = {
+        "Position": "title",
+        "Employer": "company",
+        "Link": "external_url",
+        "City": "location",
+    }
+    changed_mapping = {**mapping, "City": "province"}
+    preview = post_preview(
+        client,
+        body,
+        "mapping-bound.csv",
+        headers,
+        column_mapping=mapping,
+    )
+    token = preview.json()["preview_token"]
+
+    mismatch = post_import(
+        client,
+        body,
+        "mapping-bound.csv",
+        headers,
+        preview_token=token,
+        column_mapping=changed_mapping,
+    )
+    assert mismatch.status_code == 409
+
+    retry = post_import(
+        client,
+        body,
+        "mapping-bound.csv",
+        headers,
+        preview_token=token,
+        column_mapping=mapping,
+    )
+    assert retry.status_code == 200
+    assert retry.json()["rows_imported"] == 1
+
+
+def test_preview_token_is_bound_to_administrator(client, create_persisted_admin_token):
+    owner_token = create_persisted_admin_token(
+        f"preview-owner-{uuid.uuid4().hex}@example.com"
+    )
+    other_admin_token = create_persisted_admin_token(
+        f"preview-other-{uuid.uuid4().hex}@example.com"
+    )
+    external_url = f"https://example.com/jobs/token-owner-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("token-owner", external_url)])
+    preview = post_preview(
+        client,
+        body,
+        "owner.csv",
+        auth_header(owner_token),
+    )
+    token = preview.json()["preview_token"]
+
+    mismatch = post_import(
+        client,
+        body,
+        "owner.csv",
+        auth_header(other_admin_token),
+        preview_token=token,
+    )
+    assert mismatch.status_code == 409
+
+    retry = post_import(
+        client,
+        body,
+        "owner.csv",
+        auth_header(owner_token),
+        preview_token=token,
+    )
+    assert retry.status_code == 200
+
+
+def test_expired_preview_token_is_rejected(client, admin_token):
+    external_url = f"https://example.com/jobs/token-expired-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("token-expired", external_url)])
+    headers = auth_header(admin_token)
+    preview = post_preview(client, body, "expired.csv", headers)
+    token = preview.json()["preview_token"]
+    token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+
+    async def expire_token():
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(AdminCsvPreviewToken).where(
+                    AdminCsvPreviewToken.token_digest == token_digest
+                )
+            )
+            record = result.scalar_one()
+            record.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+
+    asyncio.run(expire_token())
+    response = post_import(
+        client,
+        body,
+        "expired.csv",
+        headers,
+        preview_token=token,
+    )
+    assert response.status_code == 409
+
+
+def test_import_preview_token_requires_admin(client, admin_token):
+    owner_headers = auth_header(admin_token)
+    external_url = f"https://example.com/jobs/token-admin-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("token-admin", external_url)])
+    preview = post_preview(client, body, "admin.csv", owner_headers)
+    token = preview.json()["preview_token"]
+
+    email = f"regular-import-{uuid.uuid4().hex}@example.com"
+    registration = client.post(
+        REGISTER,
+        json={"email": email, "password": "supersecret1", "full_name": "Regular User"},
+    )
+    assert registration.status_code == 201
+    login = client.post(LOGIN, json={"email": email, "password": "supersecret1"})
+    assert login.status_code == 200
+
+    response = post_import(
+        client,
+        body,
+        "admin.csv",
+        auth_header(login.json()["access_token"]),
+        preview_token=token,
+    )
+    assert response.status_code == 403
+
+
+def test_failed_import_does_not_make_preview_token_reusable(
+    client, admin_token, monkeypatch
+):
+    headers = auth_header(admin_token)
+    external_url = f"https://example.com/jobs/token-failure-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("token-failure", external_url)])
+    preview = post_preview(client, body, "failure.csv", headers)
+    token = preview.json()["preview_token"]
+
+    async def fail_import(*args, **kwargs):
+        raise RuntimeError("forced import failure")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr("backend.api.routes.admin_jobs._service.import_rows", fail_import)
+        failed = post_import(
+            client,
+            body,
+            "failure.csv",
+            headers,
+            preview_token=token,
+        )
+    assert failed.status_code == 500
+
+    retry = post_import(
+        client,
+        body,
+        "failure.csv",
+        headers,
+        preview_token=token,
+    )
+    assert retry.status_code == 409
+
+
+def test_concurrent_imports_cannot_reuse_preview_token(client, admin_token):
+    headers = auth_header(admin_token)
+    external_url = f"https://example.com/jobs/token-concurrent-{uuid.uuid4().hex}"
+    body = csv_bytes([job_row("token-concurrent", external_url)])
+    preview = post_preview(client, body, "concurrent.csv", headers)
+    token = preview.json()["preview_token"]
+
+    def attempt_import():
+        return post_import(
+            client,
+            body,
+            "concurrent.csv",
+            headers,
+            preview_token=token,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _: attempt_import(), range(2)))
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+
 def test_imported_job_flows_through_search_filters_and_detail(client, admin_token):
     headers = auth_header(admin_token)
     body = csv_bytes([job_row("csv-api-001", "https://example.com/jobs/csv-api-001")])
-    assert client.post(
-        IMPORT, files={"file": ("jobs.csv", body, "text/csv")}, headers=headers
-    ).status_code == 200
+    assert import_with_preview(client, body, "jobs.csv", headers).status_code == 200
 
     search = client.get(
         "/api/v1/jobs/search",
@@ -148,8 +749,8 @@ def test_imported_job_flows_through_search_filters_and_detail(client, admin_toke
 def test_reupload_is_idempotent(client, admin_token):
     headers = auth_header(admin_token)
     body = csv_bytes([job_row("csv-idempotent", "https://example.com/jobs/idempotent")])
-    first = client.post(IMPORT, files={"file": ("jobs.csv", body, "text/csv")}, headers=headers)
-    second = client.post(IMPORT, files={"file": ("jobs.csv", body, "text/csv")}, headers=headers)
+    first = import_with_preview(client, body, "jobs.csv", headers)
+    second = import_with_preview(client, body, "jobs.csv", headers)
     assert first.json()["rows_imported"] == 1
     assert second.json()["rows_imported"] == 0
     assert second.json()["rows_skipped_duplicates"] == 1
@@ -159,11 +760,9 @@ def test_same_application_url_is_deduplicated(client, admin_token):
     headers = auth_header(admin_token)
     first = csv_bytes([job_row("url-a", "https://example.com/jobs/same?utm_source=test")])
     second = csv_bytes([job_row("url-b", "https://example.com/jobs/same")])
-    first_result = client.post(
-        IMPORT, files={"file": ("a.csv", first, "text/csv")}, headers=headers
-    )
+    first_result = import_with_preview(client, first, "a.csv", headers)
     assert first_result.json()["rows_imported"] == 1
-    result = client.post(IMPORT, files={"file": ("b.csv", second, "text/csv")}, headers=headers)
+    result = import_with_preview(client, second, "b.csv", headers)
     assert result.json()["rows_imported"] == 0
     assert result.json()["rows_skipped_duplicates"] == 1
 
@@ -216,7 +815,10 @@ def test_mixed_valid_and_invalid_rows(client, admin_token):
     assert preview.json()["invalid_rows"] == 1
 
     imported = client.post(
-        IMPORT, files={"file": ("mixed.csv", body, "text/csv")}, headers=headers
+        IMPORT,
+        data={"preview_token": preview.json()["preview_token"]},
+        files={"file": ("mixed.csv", body, "text/csv")},
+        headers=headers,
     )
     assert imported.json()["rows_imported"] == 1
     assert imported.json()["rows_rejected"] == 1
@@ -227,8 +829,8 @@ def test_utf8_extra_columns_and_blank_rows(client, admin_token):
     row["title"] = "Developer role - Lusaka"
     headers = [*row, "extra_column"]
     body = csv_bytes([row], headers)
-    response = client.post(
-        IMPORT, files={"file": ("utf8.csv", body, "text/csv")}, headers=auth_header(admin_token)
+    response = import_with_preview(
+        client, body, "utf8.csv", auth_header(admin_token)
     )
     assert response.status_code == 200
     assert response.json()["rows_imported"] == 1
@@ -267,9 +869,7 @@ def test_template_and_history(client, admin_token):
     assert b"title,company" in template.content
 
     body = csv_bytes([job_row("history-001", "https://example.com/jobs/history-001")])
-    assert client.post(
-        IMPORT, files={"file": ("history.csv", body, "text/csv")}, headers=headers
-    ).status_code == 200
+    assert import_with_preview(client, body, "history.csv", headers).status_code == 200
     history = client.get(HISTORY, headers=headers)
     assert history.status_code == 200
     item = next(row for row in history.json() if row["filename"] == "history.csv")
@@ -283,8 +883,8 @@ def test_admin_page_and_date_posted_alias(client, admin_token):
     assert b"Confirm import" in page.content
 
     body = csv_bytes([job_row("alias-001", "https://example.com/jobs/alias-001")])
-    assert client.post(
-        IMPORT, files={"file": ("alias.csv", body, "text/csv")}, headers=auth_header(admin_token)
+    assert import_with_preview(
+        client, body, "alias.csv", auth_header(admin_token)
     ).status_code == 200
     jobs = client.get(
         "/api/v1/jobs",
@@ -349,8 +949,8 @@ def test_same_external_id_from_other_source_does_not_merge(client, admin_token):
 
     asyncio.run(seed())
     body = csv_bytes([job_row(external_id, "https://example.com/jobs/shared-admin")])
-    response = client.post(
-        IMPORT, files={"file": ("jobs.csv", body, "text/csv")}, headers=auth_header(admin_token)
+    response = import_with_preview(
+        client, body, "jobs.csv", auth_header(admin_token)
     )
     assert response.status_code == 200
     assert response.json()["rows_imported"] == 1
@@ -367,8 +967,8 @@ def test_fatal_import_error_rolls_back_batch(client, admin_token, monkeypatch):
     monkeypatch.setattr("backend.services.admin_csv_import._process_job", fail)
     external_id = "rollback-001"
     body = csv_bytes([job_row(external_id, "https://example.com/jobs/rollback-001")])
-    response = client.post(
-        IMPORT, files={"file": ("rollback.csv", body, "text/csv")}, headers=auth_header(admin_token)
+    response = import_with_preview(
+        client, body, "rollback.csv", auth_header(admin_token)
     )
     assert response.status_code == 500
 

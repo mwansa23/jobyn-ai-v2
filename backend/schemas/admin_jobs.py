@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -18,6 +20,11 @@ class JobImportPreview(BaseModel):
     duplicates: int
     ready_to_import: int
     errors: list[CSVRowError] = Field(default_factory=list)
+
+
+class JobImportPreviewResponse(JobImportPreview):
+    preview_token: str
+    preview_token_expires_at: datetime
 
 
 class JobImportResult(BaseModel):
