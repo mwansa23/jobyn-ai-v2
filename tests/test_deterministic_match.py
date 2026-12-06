@@ -142,11 +142,16 @@ def test_deterministic_match_requires_auth(client: TestClient):
 
 # ── no resume ───────────────────────────────────────────────────────────────
 
-def test_deterministic_match_no_resume_returns_404(client: TestClient):
+def test_deterministic_match_no_resume_returns_404(
+    client: TestClient, create_persisted_admin_token
+):
     token, _ = _register_and_login(client)
+    admin_token = create_persisted_admin_token(
+        f"ingest-admin-{uuid.uuid4().hex}@example.com"
+    )
     # Seed a job so there are active jobs
     with patch(_PATCH_REMOTIVE, new=AsyncMock(return_value=_MOCK_REMOTIVE_JOBS)):
-        client.post(INGEST_URL + "?limit=2", headers=_auth(token))
+        client.post(INGEST_URL + "?limit=2", headers=_auth(admin_token))
     r = client.post(DET_MATCH_URL, headers=_auth(token))
     assert r.status_code == 404
     assert "resume" in r.json()["detail"].lower()
@@ -217,9 +222,13 @@ def test_deterministic_match_score_in_range(client: TestClient, setup):
         assert 0 <= m["match_score"] <= 100
 
 
-def test_ingest_endpoint_returns_stats(client: TestClient, setup):
+def test_ingest_endpoint_returns_stats(
+    client: TestClient, setup, create_persisted_admin_token
+):
     """POST /api/v1/jobs/ingest returns a stats dict (ingest may fail in test env but endpoint exists)."""
-    token = setup["token"]
+    token = create_persisted_admin_token(
+        f"ingest-admin-{uuid.uuid4().hex}@example.com"
+    )
     # Mock the remotive fetch so no real HTTP call is made
     with patch(_PATCH_REMOTIVE, new=AsyncMock(return_value=[])):
         r = client.post(INGEST_URL + "?limit=2", headers=_auth(token))

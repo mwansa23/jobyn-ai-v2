@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from backend.api.routes import admin_jobs
 from backend.api.routes import admin_stats
 from backend.api.routes import admin_users
+from backend.api.routes import admin_vacancies
 from backend.api.routes import application_copilot
 from backend.api.routes import applications
 from backend.api.routes import auth
@@ -22,6 +23,7 @@ api_router.include_router(auth.router)
 
 # Administrator-only job import endpoints
 api_router.include_router(admin_jobs.router)
+api_router.include_router(admin_vacancies.router)
 api_router.include_router(admin_users.router)
 api_router.include_router(admin_stats.router)
 

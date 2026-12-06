@@ -33,7 +33,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.api.deps import get_current_user, get_session
+from backend.api.deps import get_current_user, get_session, require_admin
 from backend.models.job import Job, MatchResult
 from backend.models.resume import Resume
 from backend.models.user import User
@@ -248,7 +248,7 @@ async def job_filters(
 async def trigger_ingest(
     category: str = Query(default="software-dev"),
     limit: int = Query(default=50, ge=1, le=200),
-    current_user: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
 ) -> dict:
     from backend.services.job_ingestion import ingest_jobs
     result = await ingest_jobs(category=category, limit=limit)
@@ -269,7 +269,7 @@ async def trigger_sync(
         default=None,
         description="Comma-separated source names, or omit for all.",
     ),
-    current_user: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     from backend.ingestion.sync import run_sync

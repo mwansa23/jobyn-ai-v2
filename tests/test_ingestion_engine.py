@@ -788,6 +788,40 @@ class TestJobsAPIAuthentication:
     def test_sync_unauthenticated(self, client):
         assert client.post(JOBS_URL + "/sync").status_code == 401
 
+    def test_sync_rejects_non_admin(self, client, monkeypatch):
+        token = _token(client)
+        run_sync = AsyncMock()
+        monkeypatch.setattr("backend.ingestion.sync.run_sync", run_sync)
+
+        response = client.post(JOBS_URL + "/sync", headers=_auth(token))
+
+        assert response.status_code == 403
+        run_sync.assert_not_awaited()
+
+    def test_sync_allows_persisted_admin(
+        self, client, create_persisted_admin_token, monkeypatch
+    ):
+        token = create_persisted_admin_token(f"sync-admin-{uuid.uuid4().hex}@example.com")
+        result = SimpleNamespace(to_dict=lambda: {"sources": []})
+        run_sync = AsyncMock(return_value=result)
+        monkeypatch.setattr("backend.ingestion.sync.run_sync", run_sync)
+
+        response = client.post(JOBS_URL + "/sync", headers=_auth(token))
+
+        assert response.status_code == 200
+        assert response.json() == {"sources": []}
+        run_sync.assert_awaited_once()
+
+    def test_ingest_rejects_non_admin(self, client, monkeypatch):
+        token = _token(client)
+        ingest_jobs = AsyncMock()
+        monkeypatch.setattr("backend.services.job_ingestion.ingest_jobs", ingest_jobs)
+
+        response = client.post(JOBS_URL + "/ingest", headers=_auth(token))
+
+        assert response.status_code == 403
+        ingest_jobs.assert_not_awaited()
+
     def test_sources_unauthenticated(self, client):
         assert client.get(JOBS_URL + "/sources").status_code == 401
 
