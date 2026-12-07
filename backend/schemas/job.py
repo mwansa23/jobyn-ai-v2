@@ -19,6 +19,31 @@ from backend.schemas.common import ORMModel, PaginatedResponse
 
 
 # ------------------------------------------------------------------ #
+# Job update schema                                                    #
+# ------------------------------------------------------------------ #
+
+
+class JobUpdate(BaseModel):
+    """Partial update payload for admin vacancy editing."""
+
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = None
+    company_name: str | None = Field(default=None, min_length=1, max_length=255)
+    company_logo_url: str | None = Field(default=None, max_length=512)
+    location: str | None = Field(default=None, max_length=255)
+    location_type: str | None = None
+    employment_type: str | None = None
+    experience_level: str | None = None
+    remote_eligibility: str | None = None
+    category: str | None = None
+    external_url: str | None = Field(default=None, max_length=512)
+    province: str | None = Field(default=None, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
+    deadline: datetime | None = None
+    # Note: is_active is NOT in this schema — use dedicated deactivate/restore endpoints
+
+
+# ------------------------------------------------------------------ #
 # Job schemas                                                          #
 # ------------------------------------------------------------------ #
 

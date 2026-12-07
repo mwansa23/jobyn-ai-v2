@@ -1,4 +1,4 @@
-"""Administrator-only vacancy listing endpoints."""
+"""Administrator-only vacancy listing and management endpoints."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.deps import get_session, require_admin
 from backend.models.job import Job
 from backend.models.user import User
-from backend.schemas.job import JobListResponse, JobRead
+from backend.repositories.job import JobRepository
+from backend.schemas.job import JobListResponse, JobRead, JobUpdate
 
 router = APIRouter(prefix="/admin/jobs", tags=["Admin Vacancies"])
 
@@ -78,4 +79,92 @@ async def get_admin_vacancy(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Vacancy not found.",
         )
+    return JobRead.model_validate(job)
+
+
+@router.patch(
+    "/{job_id}",
+    response_model=JobRead,
+    summary="Partially update a vacancy",
+)
+async def update_admin_vacancy(
+    job_id: uuid.UUID,
+    payload: JobUpdate,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> JobRead:
+    """Apply a partial update to an existing non-deleted vacancy."""
+    result = await session.execute(
+        select(Job).where(Job.id == job_id, Job.deleted_at.is_(None))
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vacancy not found.",
+        )
+    updates = {
+        field: getattr(payload, field)
+        for field in payload.model_fields_set
+    }
+    if updates:
+        repo = JobRepository(session, Job)
+        await repo.update(job, **updates)
+        await session.commit()
+        await session.refresh(job)
+    return JobRead.model_validate(job)
+
+
+@router.delete(
+    "/{job_id}",
+    status_code=200,
+    summary="Deactivate (soft-delete) a vacancy",
+)
+async def deactivate_admin_vacancy(
+    job_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Set is_active=False on a vacancy without physically removing it."""
+    result = await session.execute(
+        select(Job).where(Job.id == job_id, Job.deleted_at.is_(None))
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vacancy not found.",
+        )
+    if not job.is_active:
+        return {"id": str(job_id), "is_active": False, "message": "Vacancy already deactivated."}
+    repo = JobRepository(session, Job)
+    await repo.update(job, is_active=False)
+    await session.commit()
+    return {"id": str(job_id), "is_active": False, "message": "Vacancy deactivated."}
+
+
+@router.post(
+    "/{job_id}/restore",
+    response_model=JobRead,
+    summary="Restore a deactivated vacancy",
+)
+async def restore_admin_vacancy(
+    job_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> JobRead:
+    """Set is_active=True on a previously deactivated vacancy."""
+    result = await session.execute(
+        select(Job).where(Job.id == job_id, Job.deleted_at.is_(None))
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vacancy not found.",
+        )
+    repo = JobRepository(session, Job)
+    await repo.update(job, is_active=True)
+    await session.commit()
+    await session.refresh(job)
     return JobRead.model_validate(job)
