@@ -16,6 +16,13 @@ from typing import Any
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from backend.schemas.common import ORMModel, PaginatedResponse
+from backend.models.enums import (
+    EmploymentType,
+    ExperienceLevel,
+    JobCategory,
+    LocationType,
+    RemoteEligibility,
+)
 
 
 # ------------------------------------------------------------------ #
@@ -26,16 +33,18 @@ from backend.schemas.common import ORMModel, PaginatedResponse
 class JobUpdate(BaseModel):
     """Partial update payload for admin vacancy editing."""
 
-    title: str | None = Field(default=None, min_length=1, max_length=255)
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(default="", min_length=1, max_length=255)
     description: str | None = None
-    company_name: str | None = Field(default=None, min_length=1, max_length=255)
+    company_name: str = Field(default="", min_length=1, max_length=255)
     company_logo_url: str | None = Field(default=None, max_length=512)
     location: str | None = Field(default=None, max_length=255)
-    location_type: str | None = None
-    employment_type: str | None = None
-    experience_level: str | None = None
-    remote_eligibility: str | None = None
-    category: str | None = None
+    location_type: LocationType | None = None
+    employment_type: EmploymentType | None = None
+    experience_level: ExperienceLevel | None = None
+    remote_eligibility: RemoteEligibility | None = None
+    category: JobCategory | None = None
     external_url: str | None = Field(default=None, max_length=512)
     province: str | None = Field(default=None, max_length=100)
     country: str | None = Field(default=None, max_length=100)

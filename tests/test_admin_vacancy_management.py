@@ -251,3 +251,88 @@ def test_edit_sets_logo_url_field(client, create_persisted_admin_token, create_t
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["company_logo_url"] == logo
+
+
+@pytest.mark.parametrize("field", ["title", "company_name"])
+def test_edit_rejects_null_required_fields(
+    client, create_persisted_admin_token, create_test_job, field
+):
+    marker = uuid.uuid4().hex
+    token = create_persisted_admin_token(f"null-{field}-{marker}@example.com")
+    job_id = create_test_job(f"Required Null {marker}")
+
+    response = client.patch(
+        f"{ADMIN_VACANCIES}/{job_id}",
+        headers=_auth_header(token),
+        json={field: None},
+    )
+
+    assert response.status_code == 422
+
+
+def test_edit_rejects_unknown_field(
+    client, create_persisted_admin_token, create_test_job
+):
+    marker = uuid.uuid4().hex
+    token = create_persisted_admin_token(f"unknown-{marker}@example.com")
+    job_id = create_test_job(f"Unknown Field {marker}")
+
+    response = client.patch(
+        f"{ADMIN_VACANCIES}/{job_id}",
+        headers=_auth_header(token),
+        json={"unsupported_field": "value"},
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("category", "not_a_category"),
+        ("employment_type", "not_an_employment_type"),
+        ("experience_level", "not_an_experience_level"),
+        ("remote_eligibility", "not_remote_eligibility"),
+    ],
+)
+def test_edit_rejects_invalid_enum_values(
+    client,
+    create_persisted_admin_token,
+    create_test_job,
+    field,
+    invalid_value,
+):
+    marker = uuid.uuid4().hex
+    token = create_persisted_admin_token(f"enum-{field}-{marker}@example.com")
+    job_id = create_test_job(f"Invalid Enum {marker}")
+
+    response = client.patch(
+        f"{ADMIN_VACANCIES}/{job_id}",
+        headers=_auth_header(token),
+        json={field: invalid_value},
+    )
+
+    assert response.status_code == 422
+
+
+def test_edit_nullable_field_can_be_cleared(
+    client, create_persisted_admin_token, create_test_job
+):
+    marker = uuid.uuid4().hex
+    token = create_persisted_admin_token(f"clear-{marker}@example.com")
+    job_id = create_test_job(f"Clear Field {marker}")
+
+    set_location = client.patch(
+        f"{ADMIN_VACANCIES}/{job_id}",
+        headers=_auth_header(token),
+        json={"location": "Lusaka"},
+    )
+    assert set_location.status_code == 200
+
+    clear_location = client.patch(
+        f"{ADMIN_VACANCIES}/{job_id}",
+        headers=_auth_header(token),
+        json={"location": None},
+    )
+    assert clear_location.status_code == 200
+    assert clear_location.json()["location"] is None
