@@ -211,6 +211,7 @@ Thumbs.db
 # Python virtual environments
 .venv/
 .venv312/
+.venv-collector/
 venv/
 env/
 
