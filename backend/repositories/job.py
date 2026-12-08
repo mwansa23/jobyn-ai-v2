@@ -19,10 +19,20 @@ class JobRepository(BaseRepository[Job]):
     """CRUD for :class:`Job` records."""
 
     async def get_active_jobs(self, *, offset: int = 0, limit: int = 100) -> list[Job]:
-        """Return a page of active, non-soft-deleted jobs ordered by newest first."""
+        """Return a page of active, approved, non-soft-deleted jobs ordered by newest first.
+
+        Used by the user-facing discovery endpoints (recent list, AI and
+        deterministic matching), so the moderation visibility gate applies
+        here: pending/rejected vacancies are never surfaced to users.
+        """
+        from backend.models.enums import ModerationStatus
+
         stmt = (
             self._apply_soft_delete_filter(
-                select(Job).where(Job.is_active.is_(True))
+                select(Job).where(
+                    Job.is_active.is_(True),
+                    Job.moderation_status == ModerationStatus.APPROVED,
+                )
             )
             .order_by(Job.created_at.desc())
             .offset(offset)

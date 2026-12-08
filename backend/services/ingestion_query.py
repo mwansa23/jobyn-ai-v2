@@ -13,9 +13,25 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.models.enums import ModerationStatus
 from backend.models.job import Job
 
 logger = logging.getLogger(__name__)
+
+
+def public_visibility_filters() -> list[Any]:
+    """Column filters every public/user-facing job read must apply.
+
+    Combines the pre-existing active/not-deleted gate with the Stage-2
+    moderation gate: only ``approved`` vacancies are publicly visible.
+    Administrative queries build their own unrestricted filters and must
+    NOT use this helper.
+    """
+    return [
+        Job.is_active.is_(True),
+        Job.deleted_at.is_(None),
+        Job.moderation_status == ModerationStatus.APPROVED,
+    ]
 
 
 async def search_jobs_query(
@@ -39,12 +55,11 @@ async def search_jobs_query(
 ) -> tuple[list[Job], int]:
     """Search active jobs with optional filters.
 
+    Only moderation-approved, active, non-deleted jobs are returned (the
+    public visibility gate).
     Returns (jobs, total_count).
     """
-    stmt = select(Job).where(
-        Job.is_active.is_(True),
-        Job.deleted_at.is_(None),
-    )
+    stmt = select(Job).where(*public_visibility_filters())
 
     # ------------------------------------------------------------------
     # Text search — title, company_name, description (case-insensitive)
@@ -167,8 +182,8 @@ async def search_jobs_query(
 
 
 async def get_filter_options(session: AsyncSession) -> dict[str, Any]:
-    """Return distinct filter values for frontend dropdowns."""
-    base = select(Job).where(Job.is_active.is_(True), Job.deleted_at.is_(None))
+    """Return distinct filter values for frontend dropdowns (approved jobs only)."""
+    base = select(Job).where(*public_visibility_filters())
 
     async def _distinct(col: Any) -> list[str]:
         stmt = select(func.distinct(col)).select_from(base.subquery()).where(col.isnot(None))

@@ -6,10 +6,11 @@ repositories, authentication services, and authenticated users.
 
 from __future__ import annotations  # noqa: I001
 
+import hmac
 import uuid
 from collections.abc import AsyncGenerator
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +30,7 @@ __all__ = [
     "get_user_repository",
     "oauth2_scheme",
     "require_admin",
+    "require_collector",
 ]
 
 
@@ -132,3 +134,33 @@ async def require_admin(
             detail="Administrator access required.",
         )
     return current_user
+
+
+async def require_collector(
+    x_collector_key: str | None = Header(default=None, alias="X-Collector-Key"),
+) -> None:
+    """Authenticate the machine-to-machine collector via ``X-Collector-Key``.
+
+    The expected key is read from ``Settings.COLLECTOR_API_KEY``.  When the
+    setting is unset the endpoint is considered misconfigured and returns
+    ``503 Service Unavailable`` rather than falling back to any default
+    credential.  Supplied keys are compared to the expected key in constant
+    time; the key value is never logged, echoed, or included in responses.
+    """
+
+    settings = get_settings()
+    expected = settings.COLLECTOR_API_KEY
+    if expected is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Collector ingestion is not configured.",
+        )
+
+    expected_value = expected.get_secret_value().encode("utf-8")
+    supplied = (x_collector_key or "").encode("utf-8")
+    if not supplied or not hmac.compare_digest(supplied, expected_value):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing collector key.",
+        )
+    return None

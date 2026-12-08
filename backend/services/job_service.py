@@ -188,15 +188,18 @@ class JobDiscoveryService(BaseService[JobRepository]):
             A tuple of (jobs list, total count).
         """
         jobs = await self.job_repository.get_active_jobs(offset=offset, limit=limit)
-        total = await self.job_repository.count(is_active=True)
+        from backend.models.enums import ModerationStatus
+        total = await self.job_repository.count(
+            is_active=True, moderation_status=ModerationStatus.APPROVED
+        )
         return jobs, total
 
     async def get_job(self, job_id: uuid.UUID) -> Job | None:
-        """Return a single active job by id, or None.
+        """Return a single active, approved job by id, or None.
 
-        An inactive job (is_active=False, e.g. closed/expired/removed by the
-        ingestion lifecycle) is treated the same as a missing job so callers
-        receive a consistent 404 response.
+        An inactive job (is_active=False) or a job that is not
+        moderation-approved (pending/rejected) is treated the same as a
+        missing job so callers receive a consistent 404 response.
 
         Args:
             job_id: The job's UUID.
@@ -204,8 +207,12 @@ class JobDiscoveryService(BaseService[JobRepository]):
         Returns:
             The :class:`Job` instance or ``None``.
         """
+        from backend.models.enums import ModerationStatus
+
         job = await self.job_repository.get_by_id(job_id)
         if job is not None and not job.is_active:
+            return None
+        if job is not None and job.moderation_status != ModerationStatus.APPROVED:
             return None
         return job
 

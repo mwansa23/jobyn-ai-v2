@@ -126,6 +126,7 @@ class JobRead(ORMModel):
     deadline: datetime | None = None
     last_verified: datetime | None = None
     ingestion_status: str | None = None
+    moderation_status: str = "approved"
 
 
 # ------------------------------------------------------------------ #

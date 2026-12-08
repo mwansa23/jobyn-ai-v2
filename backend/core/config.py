@@ -62,6 +62,11 @@ class Settings(BaseSettings):
     SUPABASE_JWT_SECRET: SecretStr | None = None
     SUPABASE_PUBLISHABLE_KEY: SecretStr | None = None
 
+    # Machine-to-machine key for the collector ingestion endpoint
+    # (X-Collector-Key header). Unset by default: the endpoint refuses to
+    # serve (503) until an operator configures a real key.
+    COLLECTOR_API_KEY: SecretStr | None = None
+
     # ------------------------------------------------------------------
     # Database
     # ------------------------------------------------------------------

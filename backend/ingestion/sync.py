@@ -50,6 +50,7 @@ from backend.models.enums import (
     JobCategory,
     JobSource,
     LocationType,
+    ModerationStatus,
     RemoteEligibility,
 )
 from backend.models.ingestion import IngestionSource, JobIngestionSource, JobObservation
@@ -261,10 +262,14 @@ async def _process_job(
     *,
     db_source: IngestionSource,
     seen_external_ids: set[str],
+    new_moderation_status: ModerationStatus = ModerationStatus.APPROVED,
 ) -> str:
     """Validate, classify, deduplicate, and upsert one normalised job.
 
-    Returns one of: "created", "updated", "duplicate", "rejected".
+    ``new_moderation_status`` is applied only when a brand-new Job row is
+    created; the update branch never touches ``moderation_status`` so that
+    re-ingestion preserves existing editorial decisions.  Existing callers
+    keep the ``approved`` default.
     """
     now = datetime.now(timezone.utc)
 
@@ -412,6 +417,7 @@ async def _process_job(
             salary_max=Decimal(str(norm.salary_max)) if norm.salary_max is not None else None,
             salary_currency=(norm.currency or "USD")[:3],
             source=JobSource.EXTERNAL,
+            moderation_status=new_moderation_status,
             is_active=True,
             ingestion_status=IngestionStatus.ACTIVE,
             first_seen=now,

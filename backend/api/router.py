@@ -10,6 +10,7 @@ from backend.api.routes import application_copilot
 from backend.api.routes import applications
 from backend.api.routes import auth
 from backend.api.routes import career
+from backend.api.routes import collector
 from backend.api.routes import jobs
 from backend.api.routes import prototype
 from backend.api.routes import resume
@@ -44,6 +45,9 @@ api_router.include_router(application_copilot.router)
 
 # Application tracking engine
 api_router.include_router(applications.router)
+
+# Machine-to-machine collector ingestion
+api_router.include_router(collector.router)
 
 # AI Prototype endpoints
 api_router.include_router(prototype.router)

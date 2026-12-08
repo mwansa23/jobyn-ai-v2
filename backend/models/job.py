@@ -37,6 +37,7 @@ from backend.models.enums import (
     JobCategory,
     JobSource,
     LocationType,
+    ModerationStatus,
     RemoteEligibility,
     enum_column,
 )
@@ -185,6 +186,14 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         index=True,
         server_default=IngestionStatus.ACTIVE.value,
         comment="Lifecycle state managed by the ingestion engine",
+    )
+    moderation_status: Mapped[ModerationStatus] = mapped_column(
+        enum_column(ModerationStatus),
+        default=ModerationStatus.APPROVED,
+        server_default=ModerationStatus.APPROVED.value,
+        nullable=False,
+        index=True,
+        comment="Editorial moderation state: pending/approved/rejected",
     )
     first_seen: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),

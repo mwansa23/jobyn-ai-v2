@@ -160,6 +160,20 @@ class IngestionStatus(StrEnum):
     ERROR = "error"
 
 
+class ModerationStatus(StrEnum):
+    """Editorial moderation state of a job posting.
+
+    pending  — awaiting editorial review (e.g. collected from an external
+               source before an admin approves it)
+    approved — editorially approved; publicly visible
+    rejected — editorially rejected; hidden from public listing
+    """
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 class RemoteEligibility(StrEnum):
     """Zambia-aware remote work eligibility classification."""
 
@@ -234,6 +248,7 @@ class ComplianceEventType(StrEnum):
     SOURCE_DISABLED = "source_disabled"
     JOB_REMOVED = "job_removed"
     MANUAL_REVIEW = "manual_review"
+    COLLECTOR_INGESTION = "collector_ingestion"
 
 
 def enum_column(enum_class: type[StrEnum]) -> Enum:

@@ -153,9 +153,15 @@ class ApplicationService(BaseService[ApplicationRepository]):
             InvalidStatusError: When the status string is not a valid status.
             InvalidTransitionError: When the requested initial status is not allowed.
         """
-        # Validate the job exists.
+        # Validate the job exists and is publicly visible (approved).
         job = await self.job_repository.get_by_id(job_id)
         if job is None:
+            raise JobNotFoundError(f"Job {job_id} not found.")
+        from backend.models.enums import ModerationStatus
+
+        if job.moderation_status != ModerationStatus.APPROVED:
+            # Pending/rejected vacancies are not visible to users, so they
+            # cannot be the target of a new application.
             raise JobNotFoundError(f"Job {job_id} not found.")
 
         # Parse and validate the initial status.
@@ -203,6 +209,10 @@ class ApplicationService(BaseService[ApplicationRepository]):
         """Create or advance the user's tracked application to applied."""
         job = await self.job_repository.get_by_id(job_id)
         if job is None:
+            raise JobNotFoundError(f"Job {job_id} not found.")
+        from backend.models.enums import ModerationStatus
+
+        if job.moderation_status != ModerationStatus.APPROVED:
             raise JobNotFoundError(f"Job {job_id} not found.")
 
         existing = await self.application_repository.get_existing_application(

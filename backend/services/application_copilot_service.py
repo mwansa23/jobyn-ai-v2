@@ -650,6 +650,15 @@ class ApplicationCopilotOrchestrator(
                 f"Job {job_id} not found or is no longer active."
             )
 
+        from backend.models.enums import ModerationStatus
+
+        if job.moderation_status != ModerationStatus.APPROVED:
+            # Pending/rejected vacancies are not visible to users, so the
+            # copilot must treat them as unavailable.
+            raise JobNotFoundError(
+                f"Job {job_id} not found or is no longer active."
+            )
+
         # ====================================================================
         # 3. Load authenticated user's latest resume
         # ====================================================================
