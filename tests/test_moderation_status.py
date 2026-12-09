@@ -267,6 +267,8 @@ def test_migration_backfills_approved_and_creates_index(capsys):
     assert "UPDATE jobs SET moderation_status = 'approved'" in sql
     # … and the index for admin / future public-gate queries is created.
     assert "ix_jobs_moderation_status" in sql
+    # … and the CHECK constraint enforcing the three allowed values is added.
+    assert "ck_jobs_moderation_status" in sql
 
 
 def test_migration_revision_parent():
@@ -279,3 +281,65 @@ def test_migration_revision_parent():
     spec.loader.exec_module(module)
     assert module.revision == "e5a6b7c8d9e0"
     assert module.down_revision == "d9f34a72c1b6"
+
+
+def test_migration_check_constraint_in_upgrade_sql(capsys):
+    """Upgrade SQL contains the ck_jobs_moderation_status CHECK constraint."""
+    import warnings
+
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        command.upgrade(cfg, "d9f34a72c1b6:e5a6b7c8d9e0", sql=True)
+    sql = capsys.readouterr().out
+
+    assert "ck_jobs_moderation_status" in sql
+    # All three allowed values must appear in the constraint expression.
+    assert "'pending'" in sql
+    assert "'approved'" in sql
+    assert "'rejected'" in sql
+
+
+def test_migration_drop_constraint_in_downgrade_sql(capsys):
+    """Downgrade SQL drops the CHECK constraint before the index and column.
+
+    The correct order is:
+      1. DROP CONSTRAINT ck_jobs_moderation_status
+      2. DROP INDEX ix_jobs_moderation_status
+      3. DROP COLUMN moderation_status (via ALTER TABLE)
+    All three operations must exist and appear in that sequence.
+    """
+    import warnings
+
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        command.downgrade(cfg, "e5a6b7c8d9e0:d9f34a72c1b6", sql=True)
+    sql = capsys.readouterr().out
+    sql_upper = sql.upper()
+
+    # All three operations must be present.
+    assert "DROP CONSTRAINT" in sql_upper, "DROP CONSTRAINT not found in downgrade SQL"
+    assert "DROP INDEX" in sql_upper or "ix_jobs_moderation_status" in sql, \
+        "index drop not found in downgrade SQL"
+    assert "DROP COLUMN" in sql_upper, "DROP COLUMN not found in downgrade SQL"
+
+    # Operations must appear in the correct order: constraint → index → column.
+    pos_constraint = sql_upper.find("DROP CONSTRAINT")
+    pos_index = sql.find("ix_jobs_moderation_status")
+    pos_column = sql_upper.find("DROP COLUMN")
+
+    assert pos_constraint < pos_index, (
+        "DROP CONSTRAINT must precede the index drop in downgrade SQL"
+    )
+    assert pos_index < pos_column, (
+        "index drop must precede DROP COLUMN in downgrade SQL"
+    )
