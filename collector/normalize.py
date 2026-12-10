@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -29,6 +29,9 @@ RELIEFWEB_ATTRIBUTION = "Via ReliefWeb (https://reliefweb.int)"
 
 UN_CAREERS_SOURCE_NAME = "un_careers"
 UN_CAREERS_ATTRIBUTION = "Via UN Careers (https://careers.un.org)"
+
+JOBWEB_SOURCE_NAME = "jobweb"
+JOBWEB_ATTRIBUTION = "Via Jobweb Zambia (https://jobwebzambia.com)"
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t]+")
@@ -70,7 +73,7 @@ def _parse_rw_date(raw: Any) -> datetime | None:
         try:
             dt = datetime.strptime(str(raw)[:25], fmt)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return dt
         except ValueError:
             continue
@@ -85,7 +88,7 @@ def _parse_rfc2822(raw: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt
 
 
@@ -240,7 +243,7 @@ def _un_careers_deadline(description: str) -> datetime | None:
         raw = match.group(1).strip()
         for fmt in _DEADLINE_FORMATS:
             try:
-                return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+                return datetime.strptime(raw, fmt).replace(tzinfo=UTC)
             except ValueError:
                 continue
     return None
@@ -300,7 +303,66 @@ def normalize_un_careers(raw: dict[str, Any]) -> CollectedVacancy | None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Jobweb Zambia (RSS + detail pages)
+# ---------------------------------------------------------------------------
+
+
+def normalize_jobweb(raw: dict[str, Any]) -> CollectedVacancy | None:
+    """Map one Jobweb detail-page record to a collected vacancy.
+
+    ``raw`` comes from ``jobweb.JobwebSource.fetch()`` / the detail-page
+    parser.  Returns ``None`` when the record lacks a title or URL, or
+    when the Zambia filter rejects it.
+    """
+    title = str(raw.get("title") or "").strip()
+    if not title:
+        return None
+
+    source_url = str(raw.get("source_url") or "").strip()
+    if not source_url:
+        return None
+
+    app_url = str(raw.get("application_url") or source_url).strip()
+
+    company = str(raw.get("company") or "").strip() or "Jobweb Zambia"
+    location = str(raw.get("location") or "").strip()
+    employment_type = str(raw.get("employment_type") or "").strip()
+    description = str(raw.get("description") or "").strip()
+
+    # Zambia filter: defense-in-depth (site is Zambia-only by construction).
+    if location and not looks_like_zambia(title, location) and not looks_like_zambia(description):
+        return None
+
+    external_id = str(raw.get("external_id") or "").strip()
+    if not external_id:
+        from urllib.parse import urlparse
+        path = urlparse(source_url).path.strip("/")
+        parts = [p for p in path.split("/") if p]
+        slug = parts[-1] if parts else path
+        external_id = f"jobweb-{slug}"
+
+    deadline = raw.get("deadline_dt")
+
+    return CollectedVacancy(
+        title=truncate(title, models.MAX_TITLE),
+        company=truncate(company, models.MAX_COMPANY),
+        application_url=truncate(app_url, models.MAX_URL),
+        source_name=JOBWEB_SOURCE_NAME,
+        external_id=truncate(external_id, models.MAX_EXTERNAL_ID),
+        source_url=truncate(source_url, models.MAX_URL),
+        attribution=truncate(JOBWEB_ATTRIBUTION, models.MAX_ATTRIBUTION),
+        location=truncate(location, models.MAX_LOCATION),
+        country=truncate("Zambia", models.MAX_COUNTRY),
+        description=truncate(description, models.MAX_DESCRIPTION),
+        employment_type=truncate(employment_type, models.MAX_EMPLOYMENT_TYPE),
+        date_posted=_parse_rfc2822(raw.get("pubDate")),
+        deadline=deadline,
+    )
+
+
 NORMALIZERS = {
     RELIEFWEB_SOURCE_NAME: normalize_reliefweb,
     UN_CAREERS_SOURCE_NAME: normalize_un_careers,
+    JOBWEB_SOURCE_NAME: normalize_jobweb,
 }

@@ -23,7 +23,19 @@ DEFAULT_TIMEOUT: float = 30.0
 DEFAULT_MAX_BATCH: int = 200
 DEFAULT_MAX_RETRIES: int = 3
 
-KNOWN_SOURCES = ("reliefweb", "un_careers")
+KNOWN_SOURCES = ("reliefweb", "un_careers", "jobweb")
+
+# Default enabled/disabled per source.  Keys must match KNOWN_SOURCES.
+_SOURCE_DEFAULTS: dict[str, bool] = {
+    "reliefweb": True,
+    # UN Careers is disabled by default: its official RSS feed currently
+    # returns HTTP 403 and no alternate official interface exists.
+    # Re-enable with UN_CAREERS_ENABLED=true if the feed returns.
+    "un_careers": False,
+    # Jobweb Zambia is approved and enabled by default.  All listings on
+    # jobwebzambia.com are Zambia-based so the feed is immediately useful.
+    "jobweb": True,
+}
 
 
 def _truthy(raw: str | None) -> bool:
@@ -42,6 +54,8 @@ class CollectorConfig:
     timeout: float = DEFAULT_TIMEOUT
     max_retries: int = DEFAULT_MAX_RETRIES
     user_agent: str = USER_AGENT
+    # Jobweb Zambia has no declared crawl-delay; 0.5 s is a polite default.
+    jobweb_request_delay: float = 0.5
 
     @property
     def ingest_url(self) -> str:
@@ -91,10 +105,15 @@ def load_config(env: dict[str, str] | None = None) -> CollectorConfig:
             "X-Collector-Key value and configure it as a GitHub secret."
         )
 
-    toggles = {
-        "reliefweb": _truthy(e.get("RELIEFWEB_ENABLED", "true")),
-        "un_careers": _truthy(e.get("UN_CAREERS_ENABLED", "true")),
-    }
+    # Data-driven toggles: derived from KNOWN_SOURCES so that adding a
+    # new entry to KNOWN_SOURCES automatically creates its toggle.
+    # Each source reads env var <SOURCENAME_UPPER>_ENABLED; the default
+    # comes from _SOURCE_DEFAULTS.
+    toggles: dict[str, bool] = {}
+    for src in KNOWN_SOURCES:
+        env_var = f"{src.upper()}_ENABLED"
+        default_str = "true" if _SOURCE_DEFAULTS.get(src, False) else "false"
+        toggles[src] = _truthy(e.get(env_var, default_str))
 
     raw_filter = e.get("SOURCES", "").strip()
     sources_filter: list[str] = []
@@ -115,11 +134,15 @@ def load_config(env: dict[str, str] | None = None) -> CollectorConfig:
         max_batch=int(e.get("MAX_BATCH", str(DEFAULT_MAX_BATCH))),
         timeout=float(e.get("HTTP_TIMEOUT", str(DEFAULT_TIMEOUT))),
         max_retries=int(e.get("HTTP_MAX_RETRIES", str(DEFAULT_MAX_RETRIES))),
+        jobweb_request_delay=float(e.get("JOBWEB_REQUEST_DELAY", "0.5")),
     )
 
     if not config.enabled_source_names():
+        toggle_hints = ", ".join(
+            f"{s.upper()}_ENABLED=true" for s in KNOWN_SOURCES
+        )
         raise ConfigError(
-            "No source is enabled. Set RELIEFWEB_ENABLED=true and/or "
-            "UN_CAREERS_ENABLED=true (or check the SOURCES filter)."
+            f"No source is enabled. Set one of ({toggle_hints}) "
+            "or check the SOURCES filter."
         )
     return config
