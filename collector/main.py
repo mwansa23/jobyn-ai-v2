@@ -39,8 +39,7 @@ from collector.client import (
 )
 from collector.config import ConfigError, load_config
 from collector.models import CollectedVacancy
-from collector.normalize import NORMALIZERS
-from collector.sources import build_sources
+from collector.sources import REGISTRY, build_sources
 
 EXIT_OK = 0
 EXIT_HARD_FAILURE = 1
@@ -81,7 +80,7 @@ def _run() -> int:
                 }
                 continue
 
-            normalizer = NORMALIZERS[source.name]
+            normalizer = REGISTRY[source.name].normalizer_fn
             kept = 0
             for record in raw:
                 vacancy = normalizer(record)

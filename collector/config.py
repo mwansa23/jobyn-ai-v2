@@ -23,7 +23,7 @@ DEFAULT_TIMEOUT: float = 30.0
 DEFAULT_MAX_BATCH: int = 200
 DEFAULT_MAX_RETRIES: int = 3
 
-KNOWN_SOURCES = ("reliefweb", "un_careers", "jobweb")
+KNOWN_SOURCES = ("reliefweb", "un_careers", "jobweb", "foshizo", "gozambiajobs")
 
 # Default enabled/disabled per source.  Keys must match KNOWN_SOURCES.
 _SOURCE_DEFAULTS: dict[str, bool] = {
@@ -35,6 +35,12 @@ _SOURCE_DEFAULTS: dict[str, bool] = {
     # Jobweb Zambia is approved and enabled by default.  All listings on
     # jobwebzambia.com are Zambia-based so the feed is immediately useful.
     "jobweb": True,
+    # Foshizo Jobs is approved and enabled by default.  All listings on
+    # jobs.foshizo.com are Zambia-based (HivePress, sitemap-first discovery).
+    "foshizo": True,
+    # GoZambiaJobs is approved and enabled by default.  robots.txt permits
+    # scraping of job pages with Crawl-delay: 1; /rss/ is disallowed.
+    "gozambiajobs": True,
 }
 
 
@@ -56,6 +62,12 @@ class CollectorConfig:
     user_agent: str = USER_AGENT
     # Jobweb Zambia has no declared crawl-delay; 0.5 s is a polite default.
     jobweb_request_delay: float = 0.5
+    # Foshizo Jobs: 1.0 s conservative default (Cloudflare-fronted; no declared delay).
+    foshizo_request_delay: float = 1.0
+    foshizo_max_detail_pages: int = 100
+    # GoZambiaJobs: 1.0 s (robots.txt declares Crawl-delay: 1).
+    gozambiajobs_request_delay: float = 1.0
+    gozambiajobs_max_detail_pages: int = 100
 
     @property
     def ingest_url(self) -> str:
@@ -135,6 +147,10 @@ def load_config(env: dict[str, str] | None = None) -> CollectorConfig:
         timeout=float(e.get("HTTP_TIMEOUT", str(DEFAULT_TIMEOUT))),
         max_retries=int(e.get("HTTP_MAX_RETRIES", str(DEFAULT_MAX_RETRIES))),
         jobweb_request_delay=float(e.get("JOBWEB_REQUEST_DELAY", "0.5")),
+        foshizo_request_delay=float(e.get("FOSHIZO_REQUEST_DELAY", "1.0")),
+        foshizo_max_detail_pages=int(e.get("FOSHIZO_MAX_DETAIL_PAGES", "100")),
+        gozambiajobs_request_delay=float(e.get("GOZAMBIAJOBS_REQUEST_DELAY", "1.0")),
+        gozambiajobs_max_detail_pages=int(e.get("GOZAMBIAJOBS_MAX_DETAIL_PAGES", "100")),
     )
 
     if not config.enabled_source_names():

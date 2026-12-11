@@ -17,8 +17,10 @@ class TestLoadConfig:
         config = load_config(dict(BASE_ENV))
         assert config.ingest_url == "https://backend.example/api/v1/collector/jobs"
         # UN Careers is disabled by default (feed returns 403).
-        # Jobweb is enabled by default (approved, Zambia-only site).
-        assert config.enabled_source_names() == ["reliefweb", "jobweb"]
+        # Jobweb, Foshizo, and GoZambiaJobs are enabled by default.
+        assert config.enabled_source_names() == [
+            "reliefweb", "jobweb", "foshizo", "gozambiajobs",
+        ]
         assert config.max_batch == 200
 
     def test_un_careers_disabled_by_default(self):
@@ -33,7 +35,9 @@ class TestLoadConfig:
         env = dict(BASE_ENV, UN_CAREERS_ENABLED="true")
         config = load_config(env)
         assert config.is_source_enabled("un_careers") is True
-        assert config.enabled_source_names() == ["reliefweb", "un_careers", "jobweb"]
+        assert config.enabled_source_names() == [
+            "reliefweb", "un_careers", "jobweb", "foshizo", "gozambiajobs",
+        ]
 
     def test_un_careers_explicit_false_stays_disabled(self):
         env = dict(BASE_ENV, UN_CAREERS_ENABLED="false")
@@ -58,7 +62,8 @@ class TestLoadConfig:
 
     def test_reliefweb_disabled_raises_when_only_source(self):
         """Disabling all default-enabled sources must raise ConfigError."""
-        env = dict(BASE_ENV, RELIEFWEB_ENABLED="false", JOBWEB_ENABLED="false")
+        env = dict(BASE_ENV, RELIEFWEB_ENABLED="false", JOBWEB_ENABLED="false",
+                   FOSHIZO_ENABLED="false", GOZAMBIAJOBS_ENABLED="false")
         with pytest.raises(ConfigError, match="No source is enabled"):
             load_config(env)
 
@@ -91,14 +96,17 @@ class TestLoadConfig:
             RELIEFWEB_ENABLED="false",
             UN_CAREERS_ENABLED="false",
             JOBWEB_ENABLED="false",
+            FOSHIZO_ENABLED="false",
+            GOZAMBIAJOBS_ENABLED="false",
         )
         with pytest.raises(ConfigError, match="No source is enabled"):
             load_config(env)
 
     def test_no_sources_enabled_reliefweb_only(self):
-        """Disabling reliefweb and jobweb (both default-enabled) with
+        """Disabling reliefweb, jobweb, foshizo and gozambiajobs (all default-enabled) with
         un_careers off by default leaves no enabled source."""
-        env = dict(BASE_ENV, RELIEFWEB_ENABLED="false", JOBWEB_ENABLED="false")
+        env = dict(BASE_ENV, RELIEFWEB_ENABLED="false", JOBWEB_ENABLED="false",
+                   FOSHIZO_ENABLED="false", GOZAMBIAJOBS_ENABLED="false")
         with pytest.raises(ConfigError, match="No source is enabled"):
             load_config(env)
 

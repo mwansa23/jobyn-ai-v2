@@ -33,6 +33,12 @@ UN_CAREERS_ATTRIBUTION = "Via UN Careers (https://careers.un.org)"
 JOBWEB_SOURCE_NAME = "jobweb"
 JOBWEB_ATTRIBUTION = "Via Jobweb Zambia (https://jobwebzambia.com)"
 
+FOSHIZO_SOURCE_NAME = "foshizo"
+FOSHIZO_ATTRIBUTION = "Via Foshizo Jobs (https://jobs.foshizo.com)"
+
+GOZAMBIAJOBS_SOURCE_NAME = "gozambiajobs"
+GOZAMBIAJOBS_ATTRIBUTION = "Via GoZambiaJobs (https://gozambiajobs.com)"
+
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t]+")
 
@@ -361,8 +367,127 @@ def normalize_jobweb(raw: dict[str, Any]) -> CollectedVacancy | None:
     )
 
 
+def normalize_foshizo(raw: dict[str, Any]) -> CollectedVacancy | None:
+    """Map one Foshizo detail-page record to a collected vacancy.
+
+    ``raw`` comes from ``foshizo.FoshizoSource.fetch()`` / the detail-page
+    parser.  Returns ``None`` when the record lacks a title or URL, or
+    when the Zambia filter rejects it.
+    """
+    title = str(raw.get("title") or "").strip()
+    if not title:
+        return None
+
+    source_url = str(raw.get("source_url") or "").strip()
+    if not source_url:
+        return None
+
+    app_url = str(raw.get("application_url") or source_url).strip()
+
+    company = str(raw.get("company") or "").strip() or "Foshizo Jobs"
+    location = str(raw.get("location") or "").strip()
+    employment_type = str(raw.get("employment_type") or "").strip()
+    description = str(raw.get("description") or "").strip()
+
+    # Zambia filter: defense-in-depth (site is Zambia-only by construction).
+    if location and not looks_like_zambia(title, location) and not looks_like_zambia(description):
+        return None
+
+    external_id = str(raw.get("external_id") or "").strip()
+    if not external_id:
+        from urllib.parse import urlparse
+        path = urlparse(source_url).path.strip("/")
+        parts = [p for p in path.split("/") if p]
+        slug = parts[-1] if parts else path
+        external_id = f"foshizo-{slug}"
+
+    deadline = raw.get("deadline_dt")
+
+    # pubDate: may be an ISO timestamp string from sitemap lastmod.
+    pub_date_raw = raw.get("pubDate") or ""
+    date_posted = None
+    if pub_date_raw:
+        date_posted = _parse_rw_date(pub_date_raw)
+
+    return CollectedVacancy(
+        title=truncate(title, models.MAX_TITLE),
+        company=truncate(company, models.MAX_COMPANY),
+        application_url=truncate(app_url, models.MAX_URL),
+        source_name=FOSHIZO_SOURCE_NAME,
+        external_id=truncate(external_id, models.MAX_EXTERNAL_ID),
+        source_url=truncate(source_url, models.MAX_URL),
+        attribution=truncate(FOSHIZO_ATTRIBUTION, models.MAX_ATTRIBUTION),
+        location=truncate(location, models.MAX_LOCATION),
+        country=truncate("Zambia", models.MAX_COUNTRY),
+        description=truncate(description, models.MAX_DESCRIPTION),
+        employment_type=truncate(employment_type, models.MAX_EMPLOYMENT_TYPE),
+        date_posted=date_posted,
+        deadline=deadline,
+    )
+
+
+def normalize_gozambiajobs(raw: dict[str, Any]) -> CollectedVacancy | None:
+    """Map one GoZambiaJobs detail-page record to a collected vacancy.
+
+    ``raw`` comes from ``gozambiajobs.GoZambiaJobsSource.fetch()`` / the
+    detail-page parser.  Returns ``None`` when the record lacks a title or
+    URL, or when the Zambia filter rejects it.
+    """
+    title = str(raw.get("title") or "").strip()
+    if not title:
+        return None
+
+    source_url = str(raw.get("source_url") or "").strip()
+    if not source_url:
+        return None
+
+    app_url = str(raw.get("application_url") or source_url).strip()
+
+    company = str(raw.get("company") or "").strip() or "GoZambiaJobs"
+    location = str(raw.get("location") or "").strip()
+    employment_type = str(raw.get("employment_type") or "").strip()
+    description = str(raw.get("description") or "").strip()
+
+    # Zambia filter: defense-in-depth (site is Zambia-only by construction).
+    if location and not looks_like_zambia(title, location) and not looks_like_zambia(description):
+        return None
+
+    external_id = str(raw.get("external_id") or "").strip()
+    if not external_id:
+        from urllib.parse import urlparse
+        path = urlparse(source_url).path.strip("/")
+        parts = [p for p in path.split("/") if p]
+        slug = parts[-1] if parts else path
+        external_id = f"gzj-{slug}"
+
+    deadline = raw.get("deadline_dt")
+
+    pub_date_raw = raw.get("pubDate") or ""
+    date_posted = None
+    if pub_date_raw:
+        date_posted = _parse_rw_date(pub_date_raw)
+
+    return CollectedVacancy(
+        title=truncate(title, models.MAX_TITLE),
+        company=truncate(company, models.MAX_COMPANY),
+        application_url=truncate(app_url, models.MAX_URL),
+        source_name=GOZAMBIAJOBS_SOURCE_NAME,
+        external_id=truncate(external_id, models.MAX_EXTERNAL_ID),
+        source_url=truncate(source_url, models.MAX_URL),
+        attribution=truncate(GOZAMBIAJOBS_ATTRIBUTION, models.MAX_ATTRIBUTION),
+        location=truncate(location, models.MAX_LOCATION),
+        country=truncate("Zambia", models.MAX_COUNTRY),
+        description=truncate(description, models.MAX_DESCRIPTION),
+        employment_type=truncate(employment_type, models.MAX_EMPLOYMENT_TYPE),
+        date_posted=date_posted,
+        deadline=deadline,
+    )
+
+
 NORMALIZERS = {
     RELIEFWEB_SOURCE_NAME: normalize_reliefweb,
     UN_CAREERS_SOURCE_NAME: normalize_un_careers,
     JOBWEB_SOURCE_NAME: normalize_jobweb,
+    FOSHIZO_SOURCE_NAME: normalize_foshizo,
+    GOZAMBIAJOBS_SOURCE_NAME: normalize_gozambiajobs,
 }

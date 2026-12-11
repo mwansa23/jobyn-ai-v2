@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap>
+    <loc>https://example.org/sitemap-jobs-2025-06.xml</loc>
+    <lastmod>2025-06-20T00:00:00+00:00</lastmod>
+  </sitemap>
+  <sitemap>
+    <loc>https://example.org/sitemap-jobs-2025-05.xml</loc>
+    <lastmod>2025-05-31T23:59:59+00:00</lastmod>
+  </sitemap>
+</sitemapindex>

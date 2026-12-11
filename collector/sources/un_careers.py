@@ -1,5 +1,12 @@
 """UN Careers source — official RSS feed (no authentication).
 
+DISABLED BY DEFAULT (Phase 0): the feed at the URL below currently
+returns HTTP 403 to all tested user agents, and no alternate official
+interface exists (careers.un.org fronts Inspira, an authenticated
+applicant portal that must not be scraped). Re-enable by setting
+UN_CAREERS_ENABLED=true if the feed returns; the adapter, parser and
+tests are preserved unchanged for that purpose.
+
 Feed: https://careers.un.org/lbw/home.aspx?viewtype=rss&lang=en-US
 
 This is the same permitted structured interface the backend

@@ -17,8 +17,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from collector.config import KNOWN_SOURCES
-from collector.normalize import normalize_jobweb, normalize_reliefweb, normalize_un_careers
+from collector.normalize import (
+    normalize_foshizo,
+    normalize_gozambiajobs,
+    normalize_jobweb,
+    normalize_reliefweb,
+    normalize_un_careers,
+)
 from collector.sources.base import Source
+from collector.sources.foshizo import FoshizoSource
+from collector.sources.gozambiajobs import GoZambiaJobsSource
 from collector.sources.jobweb import JobwebSource
 from collector.sources.reliefweb import ReliefWebSource
 from collector.sources.un_careers import UNCareersSource
@@ -57,6 +65,20 @@ REGISTRY: dict[str, SourceSpec] = {
         default_enabled=True,
         request_delay=0.5,
     ),
+    "foshizo": SourceSpec(
+        name="foshizo",
+        source_class=FoshizoSource,
+        normalizer_fn=normalize_foshizo,
+        default_enabled=True,
+        request_delay=1.0,
+    ),
+    "gozambiajobs": SourceSpec(
+        name="gozambiajobs",
+        source_class=GoZambiaJobsSource,
+        normalizer_fn=normalize_gozambiajobs,
+        default_enabled=True,
+        request_delay=1.0,
+    ),
 }
 
 # ---------------------------------------------------------------------------
@@ -79,4 +101,12 @@ def build_sources() -> list[Source]:
     return [REGISTRY[name].source_class() for name in KNOWN_SOURCES]
 
 
-__all__ = ["KNOWN_SOURCES", "REGISTRY", "Source", "SourceSpec", "build_sources"]
+__all__ = [
+    "KNOWN_SOURCES",
+    "REGISTRY",
+    "FoshizoSource",
+    "GoZambiaJobsSource",
+    "Source",
+    "SourceSpec",
+    "build_sources",
+]

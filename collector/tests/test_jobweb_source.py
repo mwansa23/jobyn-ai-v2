@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 
 from collector.client import CollectorHTTPError, build_http_client
 from collector.config import CollectorConfig, load_config
@@ -881,3 +882,294 @@ class TestJobwebPageCap:
             JobwebSource().fetch(client, config)
 
         assert len(fetched) <= JOBWEB_MAX_DETAIL_PAGES
+
+
+# ---------------------------------------------------------------------------
+# Correction A — Application URL selection improvements (Phase 2.2)
+# ---------------------------------------------------------------------------
+
+# A page with a social "Apply via Facebook" link before the genuine apply link.
+_DETAIL_HTML_SOCIAL_BEFORE_APPLY = """\
+<!DOCTYPE html>
+<html>
+<body>
+  <h1>IT Officer - Telezambia</h1>
+  <div class="job-description">
+    <p>IT Officer needed in Lusaka, Zambia.</p>
+  </div>
+  <a href="https://www.facebook.com/sharer/sharer.php?u=xyz">Apply via Facebook</a>
+  <a href="https://telezambia.example.com/careers/apply-it-officer">Apply Now</a>
+</body>
+</html>
+"""
+
+# A page where the ONLY "apply" links are social (should fall back to page URL).
+_DETAIL_HTML_SOCIAL_ONLY = """\
+<!DOCTYPE html>
+<html>
+<body>
+  <h1>Finance Manager - Corp Ltd</h1>
+  <div class="job-description">
+    <p>Role based in Lusaka, Zambia.</p>
+  </div>
+  <a href="https://www.facebook.com/sharer">Apply on Facebook</a>
+  <a href="https://twitter.com/intent/tweet">Apply via Twitter</a>
+</body>
+</html>
+"""
+
+# A page with multiple external links; only one is labelled Apply.
+_DETAIL_HTML_MULTIPLE_EXTERNAL = """\
+<!DOCTYPE html>
+<html>
+<body>
+  <h1>Programme Officer - NGO</h1>
+  <div class="job-description">
+    <p>Programme Officer role in Lusaka, Zambia. Requirements: degree.</p>
+  </div>
+  <a href="https://www.unrelated-news.example.com/article">Read announcement</a>
+  <a href="https://www.linkedin.com/company/ngozambia">Our LinkedIn</a>
+  <a href="https://ngozambia.example.org/jobs/programme-officer/apply">Apply for this job</a>
+</body>
+</html>
+"""
+
+
+class TestExtractApplyUrlCorrections:
+    """Phase 2.2 Correction A: improved social-link rejection."""
+
+    _URL = "https://jobwebzambia.com/job/test-job/"
+
+    def _soup(self, html: str) -> BeautifulSoup:
+        return BeautifulSoup(html, "html.parser")
+
+    def test_social_link_before_employer_link_skipped(self):
+        """Facebook 'Apply via Facebook' must not win over the employer link."""
+        from collector.sources.jobweb import _extract_apply_url
+
+        soup = self._soup(_DETAIL_HTML_SOCIAL_BEFORE_APPLY)
+        url = _extract_apply_url(soup, self._URL)
+        assert "facebook.com" not in url
+        assert url == "https://telezambia.example.com/careers/apply-it-officer"
+
+    def test_social_only_falls_back_to_page_url(self):
+        """When every 'apply' link is social, fall back to the listing URL."""
+        from collector.sources.jobweb import _extract_apply_url
+
+        soup = self._soup(_DETAIL_HTML_SOCIAL_ONLY)
+        url = _extract_apply_url(soup, self._URL)
+        assert url == self._URL
+
+    def test_multiple_external_links_picks_apply_labelled(self):
+        """With several external links, pick the one labelled 'Apply'."""
+        from collector.sources.jobweb import _extract_apply_url
+
+        soup = self._soup(_DETAIL_HTML_MULTIPLE_EXTERNAL)
+        url = _extract_apply_url(soup, self._URL)
+        assert url == "https://ngozambia.example.org/jobs/programme-officer/apply"
+        assert "linkedin.com" not in url
+        assert "unrelated-news" not in url
+
+    def test_legitimate_employer_url_accepted(self):
+        """Off-site employer link with 'Apply' text is returned unchanged."""
+        from collector.sources.jobweb import _extract_apply_url
+
+        soup = self._soup(_DETAIL_HTML_FULL)
+        url = _extract_apply_url(soup, self._URL)
+        assert url == "https://acmecorp.example.com/careers/apply"
+
+    def test_mailto_link_accepted(self):
+        """A mailto: link in 'Apply via Email' text is returned."""
+        from collector.sources.jobweb import _extract_apply_url
+
+        soup = self._soup(_DETAIL_HTML_MAILTO)
+        url = _extract_apply_url(soup, self._URL)
+        assert url.startswith("mailto:")
+
+    def test_no_apply_link_falls_back(self):
+        """With no apply or mailto link, the detail page URL is returned."""
+        from collector.sources.jobweb import _extract_apply_url
+
+        soup = self._soup(_DETAIL_HTML_MINIMAL)
+        url = _extract_apply_url(soup, self._URL)
+        assert url == self._URL
+
+
+# ---------------------------------------------------------------------------
+# Correction B — RSS description HTML stripping (Phase 2.2)
+# ---------------------------------------------------------------------------
+
+class TestRssDescriptionFallback:
+    """Phase 2.2 Correction B: HTML markup and entities stripped on RSS fallback."""
+
+    def test_html_tags_stripped_in_fallback(self):
+        """RSS description HTML is cleaned before being used as the description."""
+        from collector.sources.jobweb import _parse_detail_page
+
+        no_desc_div_html = "<html><body><h1>Finance Analyst</h1></body></html>"
+        raw_rss_desc = (
+            "<p>We are <strong>seeking</strong> a Finance Analyst"
+            " in Lusaka &amp; surroundings.</p>"
+        )
+        partial = {"title": "Finance Analyst", "description": raw_rss_desc}
+        record = _parse_detail_page(
+            no_desc_div_html,
+            "https://jobwebzambia.com/job/finance-analyst/",
+            partial,
+        )
+        assert record is not None
+        assert "<p>" not in record["description"]
+        assert "<strong>" not in record["description"]
+        assert "&amp;" not in record["description"]
+        assert "Finance Analyst" in record["description"] or "seeking" in record["description"]
+        assert "Lusaka" in record["description"]
+
+    def test_already_clean_rss_description_unchanged(self):
+        """Plain-text RSS description is returned as-is (no double-processing)."""
+        from collector.sources.jobweb import _parse_detail_page
+
+        no_desc_div_html = "<html><body><h1>Receptionist</h1></body></html>"
+        clean_desc = "Receptionist role at Lusaka office. 2 years experience required."
+        partial = {"title": "Receptionist", "description": clean_desc}
+        record = _parse_detail_page(
+            no_desc_div_html,
+            "https://jobwebzambia.com/job/receptionist/",
+            partial,
+        )
+        assert record is not None
+        assert record["description"] == clean_desc
+
+    def test_absent_rss_description_gives_empty(self):
+        """When both page and RSS description are absent, description is empty."""
+        from collector.sources.jobweb import _parse_detail_page
+
+        no_desc_html = "<html><body><h1>Driver</h1></body></html>"
+        record = _parse_detail_page(
+            no_desc_html,
+            "https://jobwebzambia.com/job/driver/",
+            {},
+        )
+        assert record is not None
+        assert record["description"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Correction C — Deadline date format and independence (Phase 2.2)
+# ---------------------------------------------------------------------------
+
+_DETAIL_HTML_DEADLINE_SLASH = """\
+<!DOCTYPE html>
+<html>
+<body>
+  <h1>Admin Officer - Govt Zambia</h1>
+  <ul>
+    <li><strong>Company:</strong> Govt Zambia</li>
+    <li><strong>Location:</strong> Lusaka</li>
+    <li><strong>Deadline:</strong> 25/07/2025</li>
+  </ul>
+  <div class="job-description"><p>Administrative role in Lusaka, Zambia.</p></div>
+</body>
+</html>
+"""
+
+_DETAIL_HTML_DEADLINE_DASH = """\
+<!DOCTYPE html>
+<html>
+<body>
+  <h1>Nurse - Ministry of Health</h1>
+  <ul>
+    <li><strong>Company:</strong> Ministry of Health</li>
+    <li><strong>Location:</strong> Ndola</li>
+    <li><strong>Deadline:</strong> 15-08-2025</li>
+  </ul>
+  <div class="job-description"><p>Nursing position in Ndola, Zambia.</p></div>
+</body>
+</html>
+"""
+
+_DETAIL_HTML_PUBDATE_AND_DEADLINE = """\
+<!DOCTYPE html>
+<html>
+<body>
+  <h1>Project Manager - NGO</h1>
+  <ul>
+    <li><strong>Company:</strong> NGO Zambia</li>
+    <li><strong>Location:</strong> Lusaka</li>
+    <li><strong>Deadline:</strong> 31 August 2025</li>
+  </ul>
+  <div class="job-description"><p>Project Manager in Lusaka, Zambia.</p></div>
+</body>
+</html>
+"""
+
+
+class TestDeadlineDateFormats:
+    """Phase 2.2 Correction C: deadline format coverage and pub-date independence."""
+
+    def _record(self, html: str, url: str, partial: dict | None = None):
+        from collector.sources.jobweb import _parse_detail_page
+
+        return _parse_detail_page(html, url, partial or {})
+
+    def test_deadline_slash_format(self):
+        """DD/MM/YYYY deadline is correctly parsed."""
+        record = self._record(
+            _DETAIL_HTML_DEADLINE_SLASH,
+            "https://jobwebzambia.com/job/admin-officer/",
+        )
+        assert record is not None
+        assert record["deadline_dt"] is not None
+        assert record["deadline_dt"].day == 25
+        assert record["deadline_dt"].month == 7
+        assert record["deadline_dt"].year == 2025
+
+    def test_deadline_dash_format(self):
+        """DD-MM-YYYY deadline is correctly parsed."""
+        record = self._record(
+            _DETAIL_HTML_DEADLINE_DASH,
+            "https://jobwebzambia.com/job/nurse-ministry/",
+        )
+        assert record is not None
+        assert record["deadline_dt"] is not None
+        assert record["deadline_dt"].day == 15
+        assert record["deadline_dt"].month == 8
+        assert record["deadline_dt"].year == 2025
+
+    def test_invalid_deadline_returns_none(self):
+        """An unparseable deadline string produces deadline_dt=None, not an error."""
+        from collector.sources.jobweb import _parse_detail_page
+
+        bad_date_html = """\
+        <html><body>
+          <h1>Analyst - Corp</h1>
+          <ul><li><strong>Deadline:</strong> not-a-date-at-all</li></ul>
+          <div class="job-description"><p>Role in Lusaka, Zambia.</p></div>
+        </body></html>
+        """
+        record = _parse_detail_page(
+            bad_date_html,
+            "https://jobwebzambia.com/job/analyst/",
+            {},
+        )
+        assert record is not None
+        assert record["deadline_dt"] is None
+
+    def test_pubdate_and_deadline_independent(self):
+        """pubDate (from RSS partial) and deadline_dt are stored in separate fields."""
+        pub_date = "Wed, 01 Jan 2025 09:00:00 +0000"
+        partial = {"pubDate": pub_date}
+        record = self._record(
+            _DETAIL_HTML_PUBDATE_AND_DEADLINE,
+            "https://jobwebzambia.com/job/project-manager/",
+            partial,
+        )
+        assert record is not None
+        # Deadline is 31 Aug 2025.
+        assert record["deadline_dt"] is not None
+        assert record["deadline_dt"].month == 8
+        assert record["deadline_dt"].day == 31
+        # Publication date is the RSS pubDate string, completely separate.
+        assert record["pubDate"] == pub_date
+        # Deadline was not assigned the pubDate.
+        assert record["deadline_dt"].year == 2025
+        assert record["deadline_dt"].month != 1 or record["deadline_dt"].day != 1

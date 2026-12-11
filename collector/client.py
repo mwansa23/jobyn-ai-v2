@@ -13,6 +13,7 @@ slice of the response body.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from typing import Any
 
@@ -101,10 +102,8 @@ def request_json(
         delay = backoff_base * (2 ** (attempt - 1))
         retry_after = response.headers.get("Retry-After")
         if retry_after:
-            try:
+            with contextlib.suppress(ValueError):
                 delay = max(delay, float(retry_after))
-            except ValueError:
-                pass
         time.sleep(delay)
     # Unreachable in practice: the loop returns on the final attempt.
     assert last_response is not None  # pragma: no cover
@@ -115,9 +114,77 @@ def request_json(
     )
 
 
+_HTML_ACCEPT = "text/html, application/xhtml+xml"
+# Headers that must not be overridden by caller-supplied extras.
+_HTML_PROTECTED = {"user-agent", "accept"}
+
+
+def request_html(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+    max_retries: int = 3,
+    backoff_base: float = 1.0,
+    retry_statuses: set[int] | None = None,
+) -> httpx.Response:
+    """Fetch an HTML page with retry/backoff on 429 and 5xx.
+
+    - Sends ``Accept: text/html, application/xhtml+xml`` and preserves
+      the configured ``User-Agent`` from the client's default headers.
+    - ``headers`` may supply extra per-request headers; they are merged
+      but cannot override the ``Accept`` or ``User-Agent`` values.
+    - Does NOT send ``X-Collector-Key`` (that header is ingest-only).
+    - On non-retryable HTTP failures raises ``CollectorHTTPError`` with
+      a safe, truncated body excerpt.
+    - Returns the raw ``httpx.Response`` for the caller to parse.
+    """
+    # Build merged headers: caller extras first, then protected overrides.
+    merged: dict[str, str] = {}
+    if headers:
+        for k, v in headers.items():
+            if k.lower() not in _HTML_PROTECTED:
+                merged[k] = v
+    # Always set Accept for HTML; User-Agent comes from client defaults.
+    merged["Accept"] = _HTML_ACCEPT
+
+    retryable = _RETRYABLE_STATUS if retry_statuses is None else retry_statuses
+    attempts = max_retries
+    last_response: httpx.Response | None = None
+
+    for attempt in range(1, attempts + 1):
+        req_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            req_kwargs["timeout"] = timeout
+        response = client.get(url, headers=merged, **req_kwargs)
+        if response.status_code not in retryable or attempt == attempts:
+            if response.status_code >= 400:
+                excerpt = safe_body_excerpt(response.text or "")
+                raise CollectorHTTPError(
+                    f"HTML request to {url} failed (HTTP {response.status_code}): "
+                    f"{excerpt}",
+                    status_code=response.status_code,
+                )
+            return response
+        last_response = response
+        delay = backoff_base * (2 ** (attempt - 1))
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            with contextlib.suppress(ValueError):
+                delay = max(delay, float(retry_after))
+        time.sleep(delay)
+    # Unreachable: loop returns or raises on the final attempt.
+    assert last_response is not None  # pragma: no cover
+    raise CollectorHTTPError(
+        f"HTML request to {url} failed after {attempts} attempts "
+        f"(last status {last_response.status_code}).",
+        status_code=last_response.status_code,
+    )
+
+
 class BatchSummary(dict):
     """Ingest response summary for one batch (received/created/...)."""
-
 
 class IngestClient:
     """Submits normalized vacancies to the authenticated ingest endpoint."""

@@ -43,7 +43,7 @@ from bs4 import BeautifulSoup
 
 from collector.client import CollectorHTTPError, request_html, request_json
 from collector.config import CollectorConfig
-from collector.normalize import JOBWEB_ATTRIBUTION
+from collector.normalize import JOBWEB_ATTRIBUTION, html_to_text
 from collector.sitemap import parse_sitemap, sitemap_delta
 from collector.throttle import sleep_between_requests
 
@@ -307,7 +307,10 @@ def _parse_detail_page(
             description = el.get_text(separator="\n", strip=True)
             break
     if not description:
-        description = str(partial.get("description", "")).strip()
+        # RSS description may contain HTML markup and encoded entities;
+        # strip before storing so the fallback text is as clean as the
+        # detail-page path.
+        description = html_to_text(str(partial.get("description", "")))
 
     # --- Deadline --------------------------------------------------------
     deadline_dt = None
@@ -378,24 +381,56 @@ def _extract_apply_url(soup: BeautifulSoup, page_url: str) -> str:
     """Find the best application URL on the page.
 
     Priority:
-    1. ``<a>`` whose text contains 'apply' that points off-site.
-    2. ``<a>`` with href starting 'mailto:'.
+    1. ``<a>`` whose text contains 'apply' that points off-site, excluding
+       well-known social-media and promotional domains that are never genuine
+       application destinations.
+    2. Any ``<a href="mailto:...">`` link on the page.
     3. Fall back to the detail page URL itself.
+
+    Social/promotional hosts are rejected so that a "Share on Facebook" link
+    appearing before the employer apply button cannot win the selection.
     """
+    # Hosts that are never genuine application destinations.
+    _SOCIAL_DOMAINS = frozenset(
+        {
+            "facebook.com", "www.facebook.com",
+            "twitter.com", "www.twitter.com", "x.com",
+            "linkedin.com", "www.linkedin.com",
+            "instagram.com", "www.instagram.com",
+            "youtube.com", "www.youtube.com",
+            "wa.me", "api.whatsapp.com",
+            "t.me", "telegram.me",
+            "pinterest.com", "www.pinterest.com",
+            "tiktok.com", "www.tiktok.com",
+        }
+    )
+
     page_host = urlparse(page_url).netloc
 
-    # Look for 'Apply' links.
+    def _is_employer_url(href: str) -> bool:
+        """True when href is an http(s) off-site non-social URL."""
+        try:
+            parsed = urlparse(href)
+        except Exception:
+            return False
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = parsed.netloc.lower()
+        return host not in _SOCIAL_DOMAINS and host != page_host and bool(host)
+
+    # Pass 1: "apply"-labelled off-site employer links.
     for a in soup.find_all("a", href=True):
         href = str(a["href"]).strip()
         text = a.get_text(strip=True).lower()
         if "apply" in text:
-            parsed = urlparse(href)
-            if parsed.scheme in ("http", "https") and parsed.netloc != page_host:
+            if _is_employer_url(href):
                 return href
+            # mailto apply links are legitimate.
+            parsed = urlparse(href)
             if parsed.scheme == "mailto":
                 return href
 
-    # Fallback: any mailto link.
+    # Pass 2: any mailto link (without requiring "apply" in the text).
     for a in soup.find_all("a", href=True):
         href = str(a["href"]).strip()
         if href.startswith("mailto:"):

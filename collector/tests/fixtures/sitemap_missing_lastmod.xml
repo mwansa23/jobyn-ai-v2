@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://example.org/jobs/no-date-1</loc>
+  </url>
+  <url>
+    <loc>https://example.org/jobs/no-date-2</loc>
+    <lastmod></lastmod>
+  </url>
+  <url>
+    <loc>https://example.org/jobs/has-date</loc>
+    <lastmod>2025-06-10</lastmod>
+  </url>
+</urlset>

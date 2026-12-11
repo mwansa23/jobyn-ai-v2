@@ -74,7 +74,9 @@ class TestDataDrivenToggles:
     def test_falsy_values_accepted(self):
         for val in ("0", "false", "False", "FALSE", "no", "off"):
             with pytest.raises(ConfigError, match="No source"):
-                load_config(dict(BASE_ENV, RELIEFWEB_ENABLED=val, JOBWEB_ENABLED="false"))
+                load_config(dict(BASE_ENV, RELIEFWEB_ENABLED=val,
+                                 JOBWEB_ENABLED="false", FOSHIZO_ENABLED="false",
+                                 GOZAMBIAJOBS_ENABLED="false"))
 
 
 class TestHypotheticalNewSource:

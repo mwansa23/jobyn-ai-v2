@@ -1,4 +1,9 @@
-"""Shared test fixtures: synthetic records and realistic API payloads."""
+"""Shared test fixtures: synthetic records, realistic API payloads, and
+XML file helpers.
+
+The XML sitemap fixtures live as .xml files in this directory; use
+``pathlib.Path(__file__).parent / "sitemap_*.xml"`` to load them.
+"""
 
 from __future__ import annotations
 

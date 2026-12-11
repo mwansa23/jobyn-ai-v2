@@ -58,6 +58,9 @@ testpaths = ["tests"]
 addopts = "-q"
 filterwarnings = [
     "error::DeprecationWarning",
+    # BeautifulSoup's lxml builder (bs4.builder._lxml) emits a spurious
+    # DeprecationWarning about lxml's strip_cdata option in lxml >= 5.3.
+    "ignore::DeprecationWarning:bs4.builder._lxml",
 ]
 
 [tool.ruff]
