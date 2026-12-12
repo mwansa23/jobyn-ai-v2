@@ -650,6 +650,19 @@ class TestGoZambiaJobsNonVacancyFilter:
     def test_various_positions_filtered(self):
         assert _is_non_vacancy_content("Various Positions Available") is True
 
+    # --- Procurement notices (must still be filtered even after override expansion) ---
+
+    def test_procurement_tender_notice_filtered(self):
+        """A procurement *notice* (not a job title) must still be filtered."""
+        assert _is_non_vacancy_content("Procurement of Tender Supplies 2027") is True
+
+    def test_request_for_procurement_suppliers_filtered(self):
+        """'Request for procurement suppliers' is a supplier-registration notice."""
+        assert _is_non_vacancy_content("Request for Procurement Suppliers — Zambia") is True
+
+    def test_procurement_supplier_registration_filtered(self):
+        assert _is_non_vacancy_content("Procurement Supplier Registration Notice") is True
+
     # --- parse_detail_page returns None for non-vacancy content ---
 
     def test_parse_returns_none_for_tender_title(self):
@@ -707,6 +720,27 @@ class TestGoZambiaJobsVacancyRetention:
 
     def test_procurement_manager_retained(self):
         assert _is_non_vacancy_content("Procurement Manager") is False
+
+    def test_procurement_director_retained(self):
+        """'Procurement Director' is a legitimate senior job title — must NOT be filtered.
+
+        Previously a false positive: 'director' was not in the override suffix list.
+        Fixed in Phase 18.4.1.
+        """
+        assert _is_non_vacancy_content(
+            "Procurement Director - Zambia National Commercial Bank"
+        ) is False
+
+    def test_procurement_analyst_retained(self):
+        """'Procurement Analyst' is a legitimate job title — must NOT be filtered.
+
+        Previously a false positive: 'analyst' was not in the override suffix list.
+        Fixed in Phase 18.4.1.
+        """
+        assert _is_non_vacancy_content("Procurement Analyst") is False
+
+    def test_procurement_analyst_with_org_retained(self):
+        assert _is_non_vacancy_content("Procurement Analyst — Zambia Sugar PLC") is False
 
     def test_tender_manager_retained(self):
         """'Tender Manager' is a job title, not a tender notice."""

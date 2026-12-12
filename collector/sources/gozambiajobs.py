@@ -284,7 +284,7 @@ _NON_VACANCY_PATTERNS: tuple[re.Pattern[str], ...] = (
 _VACANCY_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\btender\s+(manager|officer|coordinator|specialist)\b", re.IGNORECASE),
     re.compile(
-        r"\bprocurement\s+(manager|officer|coordinator|specialist|assistant)\b",
+        r"\bprocurement\s+(manager|officer|coordinator|specialist|assistant|director|analyst)\b",
         re.IGNORECASE,
     ),
 )
