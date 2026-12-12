@@ -257,8 +257,62 @@ def _expand_sitemap_index(
 
 
 # ---------------------------------------------------------------------------
-# URL filter
+# Non-vacancy content filter
 # ---------------------------------------------------------------------------
+
+# Title patterns that identify procurement/tender/supplier notices.
+# These are compiled case-insensitively and matched against the full title.
+_NON_VACANCY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Procurement tenders
+    re.compile(r"\btender\b", re.IGNORECASE),
+    re.compile(r"\bprocurement\b", re.IGNORECASE),
+    re.compile(r"\brequest\s+for\s+(proposal|quotation|tender|bid)\b", re.IGNORECASE),
+    re.compile(r"\brfp\b|\brfq\b|\brito\b", re.IGNORECASE),
+    re.compile(r"\bexpression\s+of\s+interest\b", re.IGNORECASE),
+    re.compile(r"\beoi\b", re.IGNORECASE),
+    # Supplier/vendor notices
+    re.compile(r"\bpreferred\s+supplier\b", re.IGNORECASE),
+    re.compile(r"\bsupplier\s+(listing|registration|notice|directory)\b", re.IGNORECASE),
+    re.compile(r"\bvendor\s+(registration|listing)\b", re.IGNORECASE),
+    # Aggregate / omnibus job ads (without identifiable individual positions)
+    re.compile(r"\bmultiple\s+(jobs?|positions?|vacancies|openings)\b", re.IGNORECASE),
+    re.compile(r"\bvarious\s+(positions?|vacancies)\b", re.IGNORECASE),
+)
+
+# Title keywords that explicitly indicate a legitimate individual vacancy even
+# when they overlap with the above patterns.
+_VACANCY_OVERRIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\btender\s+(manager|officer|coordinator|specialist)\b", re.IGNORECASE),
+    re.compile(
+        r"\bprocurement\s+(manager|officer|coordinator|specialist|assistant)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _is_non_vacancy_content(title: str) -> bool:
+    """Return True when a title clearly identifies non-employment content.
+
+    Conservative: a true positive (keeping a legitimate vacancy) is always
+    preferred over a false positive (incorrectly filtering it out).  The
+    rules only reject content that is unambiguously a tender notice,
+    supplier registration, or aggregate job ad.
+
+    Procurement *job titles* (e.g. "Procurement Officer", "Tender Manager")
+    are explicitly allowed by the override patterns.
+    """
+    if not title:
+        return False
+
+    # Allow procurement job titles before checking for tender patterns.
+    for override in _VACANCY_OVERRIDE_PATTERNS:
+        if override.search(title):
+            return False
+
+    return any(pattern.search(title) for pattern in _NON_VACANCY_PATTERNS)
+
+
+
 
 
 def _is_job_url(url: str) -> bool:
@@ -273,6 +327,35 @@ def _is_job_url(url: str) -> bool:
 # ---------------------------------------------------------------------------
 # Detail-page parser
 # ---------------------------------------------------------------------------
+
+
+def _extract_employer_jsonld(soup: BeautifulSoup) -> str:
+    """Extract employer/hiring organisation name from JSON-LD structured data.
+
+    Looks for ``JobPosting`` schema with ``hiringOrganization.name``.
+    Returns empty string when nothing usable is found.  Never raises.
+    """
+    import json
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        # Handle both a single object and an array.
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            schema_type = item.get("@type", "")
+            if schema_type != "JobPosting":
+                continue
+            hiring_org = item.get("hiringOrganization") or {}
+            if isinstance(hiring_org, dict):
+                name = str(hiring_org.get("name") or "").strip()
+                if name:
+                    return name
+    return ""
 
 
 def _parse_detail_page(
@@ -303,11 +386,22 @@ def _parse_detail_page(
     if not title:
         return None
 
+    # --- Non-vacancy content filter ------------------------------------
+    # Reject tenders, supplier notices, and aggregate job ads early.
+    if _is_non_vacancy_content(title):
+        logger.info(
+            "[gozambiajobs] skipping non-vacancy content: %r (%s)", title, url
+        )
+        return None
+
     # --- Company / Employer ----------------------------------------------
-    company = _extract_labeled_field(
-        soup, ["company", "employer", "organisation", "organization",
-               "hiring organisation", "hiring organization"]
-    )
+    # Priority: JSON-LD structured data > labeled fields > class-based > OG meta
+    company = _extract_employer_jsonld(soup)
+    if not company:
+        company = _extract_labeled_field(
+            soup, ["company", "employer", "organisation", "organization",
+                   "hiring organisation", "hiring organization"]
+        )
     if not company:
         # Try common job-site class selectors.
         for cls in ("company-name", "employer-name", "job-company", "organisation"):
@@ -315,6 +409,17 @@ def _parse_detail_page(
             if el:
                 company = el.get_text(strip=True)
                 break
+    if not company:
+        # Open Graph: some sites set og:site_name or a custom meta for employer.
+        for attr_name in ("employer", "job:employer", "og:site_name"):
+            meta = soup.find("meta", attrs={"property": attr_name})
+            if meta and meta.get("content"):
+                val = str(meta["content"]).strip()
+                # Reject the job board name itself.
+                if val.lower() not in ("gozambiajobs", "gozambiajobs.com",
+                                       "go zambia jobs"):
+                    company = val
+                    break
 
     # --- Location --------------------------------------------------------
     location = _extract_labeled_field(

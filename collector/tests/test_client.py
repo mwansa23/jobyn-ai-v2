@@ -233,3 +233,143 @@ class TestRedaction:
         out = safe_body_excerpt(long)
         assert len(out) < 400
         assert out.endswith("…[truncated]")
+
+
+# ---------------------------------------------------------------------------
+# Phase 11.1 — Bounded connection retries for _submit_batch
+# ---------------------------------------------------------------------------
+
+
+def make_full_config(max_retries: int = 3) -> CollectorConfig:
+    """Config with all five source toggles for the connection-retry tests."""
+    return CollectorConfig(
+        ingest_endpoint=ENDPOINT,
+        collector_api_key=API_KEY,
+        source_toggles={
+            "reliefweb": True,
+            "un_careers": False,
+            "jobweb": True,
+            "foshizo": True,
+            "gozambiajobs": True,
+        },
+        max_retries=max_retries,
+    )
+
+
+class TestSubmitConnectionRetry:
+    """IngestClient._submit_batch retries ConnectError/ConnectTimeout only."""
+
+    def _run(self, handler, config=None, backoff_base=0.0):
+        """Helper: submit one record via the given handler."""
+        call_count = 0
+
+        def transport(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            return handler(request, call_count)
+
+        config = config or make_full_config()
+        with build_http_client(
+            config, transport=httpx.MockTransport(transport)
+        ) as client:
+            ingest = IngestClient(config, client, backoff_base=backoff_base)
+            summaries = ingest.submit([make_record(0)])
+        return summaries, call_count
+
+    def test_connect_error_then_success(self, monkeypatch):
+        """First attempt raises ConnectError; second returns HTTP 200."""
+        slept: list[float] = []
+        monkeypatch.setattr("collector.client.time.sleep", slept.append)
+
+        def handler(request, n):
+            if n == 1:
+                raise httpx.ConnectError("DNS lookup failed")
+            return httpx.Response(200, json=SUMMARY)
+
+        summaries, calls = self._run(handler, backoff_base=1.0)
+        assert len(summaries) == 1
+        assert calls == 2
+        # One sleep between attempts 1 and 2.
+        assert len(slept) == 1
+        assert slept[0] == 1.0  # backoff_base * 2^0
+
+    def test_connect_error_exhausted_raises(self, monkeypatch):
+        """All max_retries attempts raise ConnectError → CollectorHTTPError."""
+        slept: list[float] = []
+        monkeypatch.setattr("collector.client.time.sleep", slept.append)
+
+        def handler(request, n):
+            raise httpx.ConnectError("DNS lookup failed")
+
+        config = make_full_config(max_retries=3)
+        with pytest.raises(CollectorHTTPError) as exc_info:
+            self._run(lambda r, n: handler(r, n), config=config, backoff_base=1.0)
+
+        # 3 attempts → 2 sleeps (not after the final attempt).
+        assert len(slept) == 2
+        assert slept == [1.0, 2.0]  # backoff_base * 2^0, * 2^1
+        # Error message must NOT contain the API key.
+        assert API_KEY not in str(exc_info.value)
+        assert "ConnectError" in str(exc_info.value)
+
+    def test_connect_timeout_then_success(self, monkeypatch):
+        """ConnectTimeout on first attempt; success on second."""
+        slept: list[float] = []
+        monkeypatch.setattr("collector.client.time.sleep", slept.append)
+
+        def handler(request, n):
+            if n == 1:
+                raise httpx.ConnectTimeout("connection timed out")
+            return httpx.Response(200, json=SUMMARY)
+
+        summaries, calls = self._run(handler, backoff_base=1.0)
+        assert len(summaries) == 1
+        assert calls == 2
+        assert len(slept) == 1
+
+    def test_read_timeout_not_retried(self, monkeypatch):
+        """ReadTimeout is NOT retried — server may already have processed the POST."""
+        slept: list[float] = []
+        monkeypatch.setattr("collector.client.time.sleep", slept.append)
+
+        def handler(request, n):
+            raise httpx.ReadTimeout("read timed out")
+
+        with pytest.raises(httpx.ReadTimeout):
+            self._run(handler, backoff_base=1.0)
+
+        # No sleep — the exception propagated immediately.
+        assert len(slept) == 0
+
+    def test_http_503_retry_behaviour_preserved(self, monkeypatch):
+        """Existing HTTP-status retry (503 → 200) still works after the change."""
+        slept: list[float] = []
+        monkeypatch.setattr("collector.client.time.sleep", slept.append)
+
+        def handler(request, n):
+            if n == 1:
+                return httpx.Response(503, text="unavailable")
+            return httpx.Response(200, json=SUMMARY)
+
+        # max_retries=2 so request_json retries the 503 on the second call.
+        config = make_full_config(max_retries=2)
+        summaries, calls = self._run(handler, config=config, backoff_base=1.0)
+        assert len(summaries) == 1
+        assert calls == 2
+        # Sleep was inside request_json (HTTP status retry), not the outer loop.
+        assert len(slept) >= 1
+
+    def test_key_absent_from_connect_error_message(self, monkeypatch):
+        """The final CollectorHTTPError message must not contain the API key."""
+        monkeypatch.setattr("collector.client.time.sleep", lambda s: None)
+
+        def handler(request, n):
+            raise httpx.ConnectError("DNS lookup failed")
+
+        config = make_full_config(max_retries=1)
+        with pytest.raises(CollectorHTTPError) as exc_info:
+            self._run(handler, config=config)
+
+        assert API_KEY not in str(exc_info.value)
+        # The exception type name is present for debugging, the key is not.
+        assert "ConnectError" in str(exc_info.value)

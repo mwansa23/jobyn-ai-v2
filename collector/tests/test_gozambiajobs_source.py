@@ -1584,10 +1584,12 @@ class TestGoZambiaJobsNormalize:
         assert result is not None
         assert result.company == "International Labour Organization"
 
-    def test_company_fallback_to_gozambiajobs(self):
+    def test_company_fallback_to_unknown_when_missing(self):
         result = normalize_gozambiajobs(self._make_raw(company=""))
         assert result is not None
-        assert result.company == "GoZambiaJobs"
+        # When no employer is identifiable, the neutral placeholder is used
+        # rather than the job-board name.
+        assert result.company == "Unknown Organisation"
 
     def test_country_always_zambia(self):
         result = normalize_gozambiajobs(self._make_raw())

@@ -352,6 +352,11 @@ _CATEGORY_RULES: list[tuple[str, list[str]]] = [
 def classify_category(title: str, description: str = "") -> str:
     """Classify a job into a category using keyword matching.
 
+    Title keywords are checked across all rules before description keywords
+    are considered.  This ensures a title like "Procurement Manager" matches
+    ``business_management`` rather than being overridden by incidental
+    technology words in the description.
+
     Args:
         title:       Job title (weighted higher than description).
         description: Job description text (optional fallback).
@@ -362,12 +367,14 @@ def classify_category(title: str, description: str = "") -> str:
     title_lower = title.lower()
     desc_lower = (description or "")[:2000].lower()  # only scan first 2000 chars
 
+    # Pass 1: title keywords only (all rules).
     for category_value, keywords in _CATEGORY_RULES:
-        # Title match has priority
         for kw in keywords:
             if kw in title_lower:
                 return category_value
-        # Description fallback
+
+    # Pass 2: description keywords only (all rules), when no title match found.
+    for category_value, keywords in _CATEGORY_RULES:
         for kw in keywords:
             if kw in desc_lower:
                 return category_value

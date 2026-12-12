@@ -752,7 +752,9 @@ class TestNormalizeJobweb:
         raw["company"] = ""
         record = normalize_jobweb(raw)
         assert record is not None
-        assert record.company == "Jobweb Zambia"
+        # When no employer is identifiable, the neutral placeholder is used
+        # rather than the job-board name.
+        assert record.company == "Unknown Organisation"
 
     def test_application_url(self):
         record = normalize_jobweb(self._full_raw())

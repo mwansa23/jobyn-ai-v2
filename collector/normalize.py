@@ -331,7 +331,7 @@ def normalize_jobweb(raw: dict[str, Any]) -> CollectedVacancy | None:
 
     app_url = str(raw.get("application_url") or source_url).strip()
 
-    company = str(raw.get("company") or "").strip() or "Jobweb Zambia"
+    company = str(raw.get("company") or "").strip() or "Unknown Organisation"
     location = str(raw.get("location") or "").strip()
     employment_type = str(raw.get("employment_type") or "").strip()
     description = str(raw.get("description") or "").strip()
@@ -384,7 +384,9 @@ def normalize_foshizo(raw: dict[str, Any]) -> CollectedVacancy | None:
 
     app_url = str(raw.get("application_url") or source_url).strip()
 
-    company = str(raw.get("company") or "").strip() or "Foshizo Jobs"
+    # Never substitute the job board name as employer; use a neutral placeholder
+    # when no actual employer can be identified from the page.
+    company = str(raw.get("company") or "").strip() or "Unknown Organisation"
     location = str(raw.get("location") or "").strip()
     employment_type = str(raw.get("employment_type") or "").strip()
     description = str(raw.get("description") or "").strip()
@@ -443,7 +445,9 @@ def normalize_gozambiajobs(raw: dict[str, Any]) -> CollectedVacancy | None:
 
     app_url = str(raw.get("application_url") or source_url).strip()
 
-    company = str(raw.get("company") or "").strip() or "GoZambiaJobs"
+    # Never substitute the job board name as employer; use a neutral placeholder
+    # when no actual employer can be identified from the page.
+    company = str(raw.get("company") or "").strip() or "Unknown Organisation"
     location = str(raw.get("location") or "").strip()
     employment_type = str(raw.get("employment_type") or "").strip()
     description = str(raw.get("description") or "").strip()

@@ -191,6 +191,33 @@ class FoshizoSource:
 # ---------------------------------------------------------------------------
 
 
+def _extract_employer_jsonld(soup: BeautifulSoup) -> str:
+    """Extract employer/hiring organisation name from JSON-LD structured data.
+
+    Looks for ``JobPosting`` schema with ``hiringOrganization.name``.
+    Returns empty string when nothing usable is found.  Never raises.
+    """
+    import json
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(script.string or "")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("@type") != "JobPosting":
+                continue
+            hiring_org = item.get("hiringOrganization") or {}
+            if isinstance(hiring_org, dict):
+                name = str(hiring_org.get("name") or "").strip()
+                if name:
+                    return name
+    return ""
+
+
 def _parse_detail_page(
     html: str,
     url: str,
@@ -211,11 +238,12 @@ def _parse_detail_page(
         return None
 
     # --- Company / Employer ----------------------------------------------
-    # HivePress renders attributes in labeled rows within
-    # .hp-listing__attributes or similar.  Also look for labeled fields.
-    company = _extract_hivepress_field(soup, ["company", "employer", "organisation",
-                                               "organization", "hiring organisation",
-                                               "hiring organization"])
+    # Priority: JSON-LD structured data > HivePress attribute fields > class-based.
+    company = _extract_employer_jsonld(soup)
+    if not company:
+        company = _extract_hivepress_field(soup, ["company", "employer", "organisation",
+                                                   "organization", "hiring organisation",
+                                                   "hiring organization"])
     if not company:
         # Try the HivePress vendor/author block.
         for cls in ("hp-listing__author", "hp-vendor__name", "entry-author"):

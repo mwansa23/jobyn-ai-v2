@@ -245,6 +245,26 @@ def _el_text(parent: ET.Element, tag: str) -> str:
 # Detail-page parser
 # ---------------------------------------------------------------------------
 
+# Tags and class patterns that identify navigational/boilerplate content
+# within a job content container. These are removed in-place before
+# extracting plain text so that sidebar widgets, breadcrumbs, related-jobs
+# sections, and social-share buttons do not pollute the description.
+_BOILERPLATE_TAGS = frozenset({"nav", "header", "footer", "script", "style", "noscript"})
+_BOILERPLATE_CLASSES = re.compile(
+    r"(sidebar|widget|related|share|social|breadcrumb|navigation|navbar"
+    r"|comments|comment|advertisement|advert|banner|popup|cookie)",
+    re.IGNORECASE,
+)
+
+
+def _strip_boilerplate(el: BeautifulSoup) -> None:
+    """Remove navigational / boilerplate sub-elements from a content block in-place."""
+    for child in el.find_all(_BOILERPLATE_TAGS):
+        child.decompose()
+    for child in el.find_all(class_=_BOILERPLATE_CLASSES):
+        child.decompose()
+
+
 
 def _parse_detail_page(
     html: str,
@@ -294,23 +314,48 @@ def _parse_detail_page(
     # --- Main description ------------------------------------------------
     description = ""
     # Look for the main job content area by common class/id patterns.
+    # Jobweb Zambia is a WP Job Manager site; common containers are:
+    # .job_description (WP Job Manager), .entry-content (classic WP theme),
+    # .job-description (generic), .content (generic).
     for selector in (
+        {"class_": "job_description"},
         {"class_": "job-description"},
         {"class_": "jobsearch-jobDescriptionText"},
         {"id": "job-description"},
+        {"id": "job_description"},
         {"class_": "entry-content"},
-        {"class_": "job_description"},
-        {"class_": "content"},
+        {"class_": "post-content"},
+        {"class_": "post_content"},
+        {"class_": "td-post-content"},
+        {"class_": "site-content"},
     ):
         el = soup.find(**selector)
         if el:
-            description = el.get_text(separator="\n", strip=True)
-            break
+            # Strip any navigation/sidebar/boilerplate sub-elements
+            _strip_boilerplate(el)
+            text = el.get_text(separator="\n", strip=True)
+            if len(text) > 10:  # ignore trivially-empty containers
+                description = text
+                break
+    if not description:
+        # Try the article or main tag as broad fallback.
+        for tag_name in ("article", "main"):
+            el = soup.find(tag_name)
+            if el:
+                _strip_boilerplate(el)
+                text = el.get_text(separator="\n", strip=True)
+                if len(text) > 10:
+                    description = text
+                    break
     if not description:
         # RSS description may contain HTML markup and encoded entities;
         # strip before storing so the fallback text is as clean as the
         # detail-page path.
-        description = html_to_text(str(partial.get("description", "")))
+        rss_desc = html_to_text(str(partial.get("description", "")))
+        # Only use RSS description if it has meaningful content (not just a
+        # title echo or a few words).
+        if len(rss_desc) > 30:
+            description = rss_desc
 
     # --- Deadline --------------------------------------------------------
     deadline_dt = None

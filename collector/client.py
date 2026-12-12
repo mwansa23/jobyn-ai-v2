@@ -218,17 +218,36 @@ class IngestClient:
     def _submit_batch(self, chunk: list[CollectedVacancy]) -> BatchSummary:
         url = self._config.ingest_url
         payload = {"jobs": [r.model_dump(mode="json") for r in chunk]}
-        response = request_json(
-            self._client,
-            "POST",
-            url,
-            json=payload,
-            # Per-request header: the key must only ever be sent to the
-            # ingest endpoint, never to external sources.
-            headers={"X-Collector-Key": self._config.collector_api_key},
-            max_retries=self._config.max_retries,
-            backoff_base=self._backoff_base,
-        )
+        attempts = self._config.max_retries
+        for attempt in range(1, attempts + 1):
+            try:
+                response = request_json(
+                    self._client,
+                    "POST",
+                    url,
+                    json=payload,
+                    # Per-request header: the key must only ever be sent to the
+                    # ingest endpoint, never to external sources.
+                    headers={"X-Collector-Key": self._config.collector_api_key},
+                    max_retries=self._config.max_retries,
+                    backoff_base=self._backoff_base,
+                )
+                break  # connection established; handle the response below
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # Safe to retry: connection never reached the server, so
+                # the POST was not transmitted and no server-side effect
+                # could have occurred.  Other transport exceptions (e.g.
+                # ReadTimeout, WriteTimeout) are intentionally NOT caught
+                # here because the server may already have processed the
+                # request; retrying those could cause duplicate submissions.
+                if attempt == attempts:
+                    raise CollectorHTTPError(
+                        f"Ingest endpoint unreachable after {attempts} "
+                        f"attempt(s): {type(exc).__name__}",
+                        status_code=None,
+                    ) from exc
+                delay = self._backoff_base * (2 ** (attempt - 1))
+                time.sleep(delay)
 
         body_text = response.text or ""
 
