@@ -153,6 +153,14 @@ class MatchResultRead(ORMModel):
     matcher_type: str
     created_at: datetime
 
+    # Vacancy identity — populated from the eagerly loaded MatchResult.job
+    # relationship in the list_matches route handler.  All three fields are
+    # nullable so that any defensive null-check in the route layer does not
+    # break serialisation.
+    job_title: str | None = None
+    company_name: str | None = None
+    job_location: str | None = None
+
 
 # ------------------------------------------------------------------ #
 # Job match response                                                   #

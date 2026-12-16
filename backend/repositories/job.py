@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from backend.models.job import Job, MatchResult
 from backend.repositories.base import BaseRepository
@@ -77,8 +78,18 @@ class MatchResultRepository(BaseRepository[MatchResult]):
         limit: int = 50,
         matcher_type: str | None = None,
     ) -> list[MatchResult]:
-        """Return match results for a user, newest first."""
-        stmt = select(MatchResult).where(MatchResult.user_id == user_id)
+        """Return match results for a user, newest first.
+
+        The ``job`` relationship is eagerly loaded via ``selectinload`` so that
+        the route layer can read ``match.job.title`` etc. without triggering
+        lazy-load errors on the async session.  This adds one IN-query for the
+        batch of jobs rather than one query per match (no N+1).
+        """
+        stmt = (
+            select(MatchResult)
+            .options(selectinload(MatchResult.job))
+            .where(MatchResult.user_id == user_id)
+        )
         if matcher_type is not None:
             stmt = stmt.where(MatchResult.matcher_type == matcher_type)
         stmt = (

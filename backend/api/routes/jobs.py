@@ -150,8 +150,21 @@ async def list_matches(
     matches, total = await service.get_user_matches(
         current_user.id, offset=offset, limit=limit, matcher_type=matcher_type
     )
+    items: list[MatchResultRead] = []
+    for m in matches:
+        mr = MatchResultRead.model_validate(m)
+        # The job relationship is eagerly loaded by get_user_matches via
+        # selectinload, so accessing m.job here does NOT trigger a lazy load.
+        # Accessing m.job on a non-loaded async relationship would raise
+        # MissingGreenlet, so the defensive check protects against fixture
+        # data or future relationship changes.
+        if m.job is not None:
+            mr.job_title = m.job.title
+            mr.company_name = m.job.company_name
+            mr.job_location = m.job.location
+        items.append(mr)
     return PaginatedResponse(
-        items=[MatchResultRead.model_validate(m) for m in matches],
+        items=items,
         total=total, offset=offset, limit=limit,
     )
 

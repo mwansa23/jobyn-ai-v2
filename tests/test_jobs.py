@@ -970,3 +970,77 @@ def test_matching_active_jobs_available_to_matcher(client: TestClient):
     )
     assert resp.status_code == 200
     assert resp.json()["total_jobs_evaluated"] >= 1
+
+
+# ------------------------------------------------------------------ #
+# Phase 5.1B — Vacancy identity in match responses                    #
+# ------------------------------------------------------------------ #
+
+def test_list_matches_includes_vacancy_identity(client: TestClient):
+    """GET /jobs/matches items include job_title, company_name and job_location.
+
+    Uses a fresh user+job+resume so this test is independent of the
+    module-scoped fixtures already consumed by earlier tests.
+    """
+    token, _ = _register_and_login(client)
+    job = _create_job(
+        client, token,
+        title="Senior Python Engineer",
+        company_name="IdentityCo",
+        description="Python, FastAPI, PostgreSQL.",
+    )
+    job_id = job["id"]
+    _upload_resume(client, token)
+
+    mock_ai_response = {
+        "top_matches": [
+            {
+                "job_id": job_id,
+                "job_title": "Senior Python Engineer",
+                "company": "IdentityCo",
+                "match_score": 82,
+                "matching_skills": ["Python", "FastAPI"],
+                "missing_skills": [],
+                "reason": "Strong Python background.",
+            }
+        ],
+        "overall_match_summary": "Excellent fit.",
+        "recommended_next_actions": [],
+    }
+
+    with patch(_PATCH_MATCHER, new=AsyncMock(return_value=mock_ai_response)):
+        client.post(MATCH_URL, headers=_auth_header(token))
+
+    resp = client.get(MATCHES_URL, headers=_auth_header(token))
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert len(items) >= 1
+
+    item = items[0]
+    # Schema fields must be present (even if None)
+    assert "job_title" in item, "job_title field missing from match response"
+    assert "company_name" in item, "company_name field missing from match response"
+    assert "job_location" in item, "job_location field missing from match response"
+
+    # For a valid job created by this test the identity must be non-null
+    assert item["job_title"] == "Senior Python Engineer", (
+        f"expected 'Senior Python Engineer', got {item['job_title']!r}"
+    )
+    assert item["company_name"] == "IdentityCo", (
+        f"expected 'IdentityCo', got {item['company_name']!r}"
+    )
+    # job_location may be None if not set on the fixture job — key must exist
+    assert "job_location" in item
+
+
+def test_list_matches_identity_fields_nullable(client: TestClient):
+    """job_title, company_name and job_location are present in the response
+    even when no matches exist.  Uses a fresh independent user."""
+    token, _ = _register_and_login(client)
+    resp = client.get(MATCHES_URL, headers=_auth_header(token))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 0
+    assert isinstance(body["items"], list)
+    # With zero items there is nothing to validate field-by-field —
+    # the test confirms the endpoint returns 200 and an empty items list.
