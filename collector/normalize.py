@@ -39,6 +39,270 @@ FOSHIZO_ATTRIBUTION = "Via Foshizo Jobs (https://jobs.foshizo.com)"
 GOZAMBIAJOBS_SOURCE_NAME = "gozambiajobs"
 GOZAMBIAJOBS_ATTRIBUTION = "Via GoZambiaJobs (https://gozambiajobs.com)"
 
+# ---------------------------------------------------------------------------
+# Employer / location normalization (Phase 7.6B — P2)
+# ---------------------------------------------------------------------------
+
+# Portal identities that must NEVER be treated as a verified employer.
+_PORTAL_EMPLOYER_TOKENS = frozenset(
+    {
+        "foshizo",
+        "foshizo jobs",
+        "gozambiajobs",
+        "go zambia jobs",
+        "jobweb",
+        "jobweb zambia",
+        "jobwebzambia",
+        "jobs foshizo com",
+        "gozambiajobs com",
+        "jobwebzambia com",
+    }
+)
+
+# Known Zambian place tokens used to validate recovered locations and to
+# split the Foshizo description head into employer / location parts.
+_ZAMBIA_PLACE_TOKENS = (
+    "lusaka",
+    "ndola",
+    "kitwe",
+    "livingstone",
+    "solwezi",
+    "kalumbila",
+    "mansa",
+    "kabwe",
+    "chingola",
+    "mufulira",
+    "luanshya",
+    "chililabombwe",
+    "chipata",
+    "mongu",
+    "kasama",
+    "copperbelt",
+    "north-western province",
+    "luapula province",
+    "lusaka province",
+    "southern province",
+    "eastern province",
+    "western province",
+    "northern province",
+    "muchinga province",
+    "central province",
+    "zambia",
+)
+
+# Contract vocabulary tokens that terminate the Foshizo head's
+# employer/location region and must never be read as employer or location.
+_CONTRACT_TOKENS = frozenset(
+    {
+        "full-time",
+        "full time",
+        "part-time",
+        "part time",
+        "contract",
+        "temporary",
+        "internship",
+        "intern",
+        "freelance",
+        "volunteer",
+        "consultancy",
+    }
+)
+
+# GoZambiaJobs recency markers ("2w ago") that must never be read as
+# employer or location values.
+_RECENCY_RE = re.compile(r"^\d+\s*[wdhm]\s+ago$", re.IGNORECASE)
+
+
+def _normalise_identity(value: str) -> str:
+    """Lowercase, strip punctuation/domains and collapse whitespace."""
+    text = str(value or "").strip().lower()
+    text = re.sub(r"https?://\S+", " ", text)
+    text = text.replace(".", " ").replace("/", " ").replace("-", " ")
+    text = re.sub(r"[^\w\s]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def is_portal_identity(value: str) -> bool:
+    """True when ``value`` is a known job-portal identity, not an employer."""
+    return _normalise_identity(value) in _PORTAL_EMPLOYER_TOKENS
+
+
+def _is_place_token(token: str) -> bool:
+    low = token.strip().lower().strip(",;:.()")
+    if not low:
+        return False
+    for place in _ZAMBIA_PLACE_TOKENS:
+        if low == place or place.startswith(low) or low in place or place in low:
+            return True
+    return False
+
+
+# Leading words that identify prose fragments, not employer names.
+_EMPLOYER_STOPWORDS = frozenset(
+    {"in", "at", "for", "with", "the", "and", "of", "a", "an", "on", "by"}
+)
+_EMPLOYER_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9&.,'’\-() ]*$")
+
+
+def _employer_candidate_ok(value: str) -> bool:
+    """Validate a recovered employer candidate.
+
+    Rejects empty values, stopword-led prose fragments, non-capitalised
+    leading tokens, and anything failing the employer-name shape.  Used
+    by both source head extractors so prose descriptions fall back to the
+    ``Unknown Organisation`` convention instead of yielding fragments.
+    """
+    candidate = str(value or "").strip()
+    if not candidate or is_portal_identity(candidate):
+        return False
+    tokens = candidate.split()
+    if not tokens:
+        return False
+    if tokens[0].lower() in _EMPLOYER_STOPWORDS:
+        return False
+    if not tokens[0][:1].isupper():
+        return False
+    if not _EMPLOYER_SHAPE_RE.match(candidate):
+        return False
+    if not any(ch.isalpha() for ch in candidate):
+        return False
+    return True
+
+
+def _clean_head_value(value: str) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip(" \t,;:-–•")).strip()
+
+
+def _resolve_employer(raw_company: str, recovered: str) -> str:
+    """Return a verified employer, never a portal identity.
+
+    Preference: a genuine non-portal extracted company, then a recovered
+    employer from reliable source content, then the project's established
+    ``Unknown Organisation`` convention.  A portal name is never returned.
+    """
+    company = str(raw_company or "").strip()
+    if company and not is_portal_identity(company):
+        return company
+    recovered = str(recovered or "").strip()
+    if recovered and not is_portal_identity(recovered):
+        return recovered
+    return "Unknown Organisation"
+
+
+def _foshizo_head_extract(
+    description: str, title: str
+) -> tuple[str, str]:
+    """Recover (employer, location) from a Foshizo description head.
+
+    Foshizo description heads are structured::
+
+        Jobs <Category> <Title> <Employer...> <Location> <Contract> Ref: ...
+
+    Extraction requires the literal ``Jobs`` portal marker at the head's
+    start — prose descriptions never enter this path and keep their
+    ``Unknown Organisation`` fallback.  The title is located verbatim;
+    tokens between the title and the first contract token are split at
+    the rightmost known place token into employer (before) and location
+    (the place token, possibly extended by a trailing province fragment).
+    Values are returned only when the split is unambiguous and the
+    employer candidate passes ``_employer_candidate_ok``; otherwise
+    ``("", "")`` is returned.
+    """
+    empty = ("", "")
+    head = str(description or "")[:300]
+    if not head or not title:
+        return empty
+    # Structured-head marker: Foshizo heads begin with the literal token
+    # "Jobs" followed by the category.  Without it, treat the text as prose.
+    if not re.match(r"^\s*Jobs\b", head):
+        return empty
+    idx = head.find(title)
+    if idx < 0:
+        return empty
+    tail = head[idx + len(title):]
+    # Region of interest ends at the first contract token.
+    low_tail = tail.lower()
+    cut = len(tail)
+    for token in _CONTRACT_TOKENS:
+        pos = low_tail.find(token)
+        if pos != -1 and pos < cut:
+            cut = pos
+    region = tail[:cut]
+    raw_tokens = [t for t in re.split(r"\s+", region.strip()) if t]
+    tokens = [t.strip(",;:.()") for t in raw_tokens if t.strip(",;:.()")]
+    if not tokens:
+        return empty
+    # Rightmost place token splits employer / location.
+    place_index = -1
+    for i in range(len(tokens) - 1, -1, -1):
+        if _is_place_token(tokens[i]):
+            place_index = i
+            break
+    if place_index <= 0:
+        # No unambiguous split: a leading place token (or none) means we
+        # cannot separate employer from location reliably.
+        return empty
+    employer = _clean_head_value(" ".join(tokens[:place_index]))
+    location_tokens = [tokens[place_index]]
+    # Allow a following province fragment such as "Luapula Province".
+    j = place_index + 1
+    while j < len(tokens) and _is_place_token(tokens[j]):
+        location_tokens.append(tokens[j])
+        j += 1
+    location = _clean_head_value(" ".join(location_tokens))
+    if not _employer_candidate_ok(employer):
+        return empty
+    return employer, location
+
+
+def _gozambiajobs_head_extract(
+    description: str, title: str
+) -> tuple[str, str]:
+    """Recover (employer, location) from a GoZambiaJobs description head.
+
+    GoZambiaJobs heads are bullet-delimited::
+
+        Jobs search <Title> <Employer> • <Contract> • <Location> • <2w ago> ...
+
+    Extraction requires the literal ``Jobs search`` marker — prose
+    descriptions never enter this path.  The employer is the tail of the
+    first bullet segment after the title and must pass
+    ``_employer_candidate_ok``; the location is the first later bullet
+    segment that contains a known Zambian place token.  Contract tokens
+    and recency markers are never returned.  Unambiguous values only;
+    otherwise ``("", "")``.
+    """
+    empty = ("", "")
+    head = str(description or "")[:300]
+    if not head or not title:
+        return empty
+    # Structured-head marker: GoZambiaJobs heads begin with "Jobs search".
+    if "jobs search" not in head.lower():
+        return empty
+    segments = [seg.strip() for seg in head.split("•")]
+    if not segments:
+        return empty
+    first = re.sub(r"^\s*Jobs\s+search\s+", " ", segments[0], count=1)
+    idx = first.lower().find(title.lower())
+    if idx < 0:
+        return empty
+    employer = _clean_head_value(first[idx + len(title):])
+    if not _employer_candidate_ok(employer):
+        employer = ""
+    location = ""
+    for seg in segments[1:]:
+        cleaned = _clean_head_value(seg)
+        if not cleaned or _RECENCY_RE.match(cleaned):
+            continue
+        if cleaned.lower() in _CONTRACT_TOKENS:
+            continue
+        if _is_place_token(cleaned):
+            location = cleaned
+            break
+    if employer or location:
+        return employer, location
+    return empty
+
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t]+")
 
@@ -331,7 +595,9 @@ def normalize_jobweb(raw: dict[str, Any]) -> CollectedVacancy | None:
 
     app_url = str(raw.get("application_url") or source_url).strip()
 
-    company = str(raw.get("company") or "").strip() or "Unknown Organisation"
+    # Employer: portal identities are rejected outright; Jobweb's extracted
+    # companies are preserved unchanged (Phase 7.6B P2 guard).
+    company = _resolve_employer(str(raw.get("company") or "").strip(), "")
     location = str(raw.get("location") or "").strip()
     employment_type = str(raw.get("employment_type") or "").strip()
     description = str(raw.get("description") or "").strip()
@@ -384,12 +650,23 @@ def normalize_foshizo(raw: dict[str, Any]) -> CollectedVacancy | None:
 
     app_url = str(raw.get("application_url") or source_url).strip()
 
-    # Never substitute the job board name as employer; use a neutral placeholder
-    # when no actual employer can be identified from the page.
-    company = str(raw.get("company") or "").strip() or "Unknown Organisation"
-    location = str(raw.get("location") or "").strip()
     employment_type = str(raw.get("employment_type") or "").strip()
     description = str(raw.get("description") or "").strip()
+
+    # Employer/location recovery (Phase 7.6B P2): the portal identity is
+    # never a verified employer; when the adapter could not extract a
+    # genuine company/location, recover both from the structured Foshizo
+    # description head, keeping the established Unknown Organisation
+    # convention when recovery is ambiguous.
+    recovered_employer, recovered_location = _foshizo_head_extract(
+        description, title
+    )
+    company = _resolve_employer(
+        str(raw.get("company") or "").strip(), recovered_employer
+    )
+    location = (
+        str(raw.get("location") or "").strip() or recovered_location
+    )
 
     # Zambia filter: defense-in-depth (site is Zambia-only by construction).
     if location and not looks_like_zambia(title, location) and not looks_like_zambia(description):
@@ -445,12 +722,23 @@ def normalize_gozambiajobs(raw: dict[str, Any]) -> CollectedVacancy | None:
 
     app_url = str(raw.get("application_url") or source_url).strip()
 
-    # Never substitute the job board name as employer; use a neutral placeholder
-    # when no actual employer can be identified from the page.
-    company = str(raw.get("company") or "").strip() or "Unknown Organisation"
-    location = str(raw.get("location") or "").strip()
     employment_type = str(raw.get("employment_type") or "").strip()
     description = str(raw.get("description") or "").strip()
+
+    # Employer/location recovery (Phase 7.6B P2): the portal identity is
+    # never a verified employer; recover employer/location from the
+    # bullet-delimited GoZambiaJobs description head when unambiguous,
+    # ignoring contract tokens and recency markers, and fall back to the
+    # established Unknown Organisation convention otherwise.
+    recovered_employer, recovered_location = _gozambiajobs_head_extract(
+        description, title
+    )
+    company = _resolve_employer(
+        str(raw.get("company") or "").strip(), recovered_employer
+    )
+    location = (
+        str(raw.get("location") or "").strip() or recovered_location
+    )
 
     # Zambia filter: defense-in-depth (site is Zambia-only by construction).
     if location and not looks_like_zambia(title, location) and not looks_like_zambia(description):

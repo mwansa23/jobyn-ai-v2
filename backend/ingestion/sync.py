@@ -354,6 +354,11 @@ async def _process_job(
     remote_eligibility = _safe_enum(RemoteEligibility, loc.remote_eligibility)
     job_category = _safe_enum(JobCategory, category)
 
+    # Phase 7.6B: a confirmed-expired parsed deadline deactivates the
+    # vacancy (both create and update paths below); missing/unparseable
+    # deadlines never do.
+    expired = _deadline_is_expired(norm.deadline, now)
+
     # -----------------------------------------------------------------------
     # Upsert
     # -----------------------------------------------------------------------
@@ -379,6 +384,22 @@ async def _process_job(
         existing_job.missed_syncs = 0
         existing_job.ingestion_status = IngestionStatus.ACTIVE
         existing_job.is_active = True
+
+        # Phase 7.6B guards — collector-sourced rows only (internal /
+        # user-created vacancies are never corrected by the collector).
+        if existing_job.created_by_user_id is None:
+            # Refresh a weak stored employer (portal identity / Unknown /
+            # empty) from a reliable incoming company; never downgrade a
+            # genuine stored employer.
+            if _incoming_employer_is_reliable(norm.company) and _employer_is_weak(
+                existing_job.company_name
+            ):
+                existing_job.company_name = str(norm.company).strip()
+            # Expiry safety: a confirmed-expired deadline marks the row
+            # expired and inactive while preserving its moderation status.
+            if expired:
+                existing_job.ingestion_status = IngestionStatus.EXPIRED
+                existing_job.is_active = False
         if norm.salary_min is not None:
             from decimal import Decimal
             existing_job.salary_min = Decimal(str(norm.salary_min))
@@ -418,8 +439,10 @@ async def _process_job(
             salary_currency=(norm.currency or "USD")[:3],
             source=JobSource.EXTERNAL,
             moderation_status=new_moderation_status,
-            is_active=True,
-            ingestion_status=IngestionStatus.ACTIVE,
+            is_active=not expired,
+            ingestion_status=(
+                IngestionStatus.EXPIRED if expired else IngestionStatus.ACTIVE
+            ),
             first_seen=now,
             last_seen=now,
             last_verified=now,
@@ -656,3 +679,53 @@ def _build_connectors(
         connectors.append(UNCareersConnector())
 
     return connectors
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.6B guards: employer refresh + deadline expiry safety
+# ---------------------------------------------------------------------------
+
+# Portal identities and the project's missing-employer convention.  An
+# incoming collector company is only allowed to REPLACE a stored employer
+# when the stored value is one of these weak values; a genuine stored
+# employer is never downgraded.
+_WEAK_EMPLOYER_TOKENS = frozenset(
+    {
+        "",
+        "unknown",
+        "unknown organisation",
+        "unknown organization",
+        "foshizo",
+        "foshizo jobs",
+        "gozambiajobs",
+        "go zambia jobs",
+        "jobweb",
+        "jobweb zambia",
+        "jobwebzambia",
+    }
+)
+
+
+def _employer_is_weak(value: str | None) -> bool:
+    """True when a stored employer is a portal identity or missing."""
+    return str(value or "").strip().lower() in _WEAK_EMPLOYER_TOKENS
+
+
+def _incoming_employer_is_reliable(value: str | None) -> bool:
+    """True when an incoming employer is present and not a portal identity."""
+    return not _employer_is_weak(value)
+
+
+def _deadline_is_expired(
+    deadline: datetime | None, now: datetime
+) -> bool:
+    """True only when a parsed deadline is confirmed to be in the past.
+
+    A missing or unparseable deadline never deactivates a vacancy.  Naive
+    datetimes are treated as UTC before comparison.
+    """
+    if deadline is None:
+        return False
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return deadline <= now

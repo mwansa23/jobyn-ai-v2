@@ -43,6 +43,7 @@ from bs4 import BeautifulSoup
 
 from collector.client import CollectorHTTPError, request_html, request_json
 from collector.config import CollectorConfig
+from collector.dates import extract_deadline, parse_deadline_text
 from collector.normalize import JOBWEB_ATTRIBUTION, html_to_text
 from collector.sitemap import parse_sitemap, sitemap_delta
 from collector.throttle import sleep_between_requests
@@ -64,25 +65,8 @@ JOBWEB_MAX_DETAIL_PAGES = 100
 # Dublin Core namespace used for dc:creator in some RSS feeds.
 _DC_NS = "http://purl.org/dc/elements/1.1/"
 
-# Deadline patterns (similar to normalize._DEADLINE_PATTERNS).
-_DEADLINE_PATTERNS = (
-    re.compile(r"deadline[:\s]+(\d{1,2}\s+\w+\s+\d{4})", re.IGNORECASE),
-    re.compile(r"closing\s+date[:\s]+(\d{1,2}\s+\w+\s+\d{4})", re.IGNORECASE),
-    re.compile(r"application\s+deadline[:\s]+(\d{1,2}\s+\w+\s+\d{4})", re.IGNORECASE),
-    # ISO / numeric formats
-    re.compile(r"deadline[:\s]+(\d{4}-\d{2}-\d{2})", re.IGNORECASE),
-    re.compile(r"closing\s+date[:\s]+(\d{4}-\d{2}-\d{2})", re.IGNORECASE),
-    # "DD/MM/YYYY" and "DD-MM-YYYY"
-    re.compile(r"deadline[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{4})", re.IGNORECASE),
-    re.compile(r"closing\s+date[:\s]+(\d{1,2}[/-]\d{1,2}[/-]\d{4})", re.IGNORECASE),
-)
-_DEADLINE_FORMATS = (
-    "%d %B %Y",
-    "%d %b %Y",
-    "%Y-%m-%d",
-    "%d/%m/%Y",
-    "%d-%m-%Y",
-)
+# Closing-date parsing is delegated to the shared ``collector.dates``
+# module (ordinal suffixes, weekday prefixes, commas, trigger phrases).
 
 
 class JobwebSource:
@@ -502,23 +486,10 @@ def _slug_from_url(url: str) -> str:
 
 
 def _parse_deadline(raw: str) -> datetime | None:
-    """Parse a deadline string from a labeled field."""
-    raw = raw.strip()
-    for fmt in _DEADLINE_FORMATS:
-        try:
-            return datetime.strptime(raw, fmt).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    return None
+    """Parse a deadline string from a labeled field (shared parser)."""
+    return parse_deadline_text(raw)
 
 
 def _parse_deadline_from_text(text: str) -> datetime | None:
-    """Search free text for a deadline pattern."""
-    for pattern in _DEADLINE_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            raw = match.group(1).strip()
-            result = _parse_deadline(raw)
-            if result:
-                return result
-    return None
+    """Search free text for a trigger-scoped closing date (shared parser)."""
+    return extract_deadline(text)
